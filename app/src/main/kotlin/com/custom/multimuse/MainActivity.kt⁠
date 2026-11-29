@@ -88,6 +88,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.ProfileStore
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
+import androidx.webkit.UserAgentMetadata
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -260,12 +261,7 @@ private object TotpAuth {
     }
 }
 
-/**
- * Three-layer crash shield:
- *  1. Main-thread exceptions are caught and logged, restarting the Looper (budget: 6 per 5s).
- *  2. Background-thread exceptions are logged and swallowed instead of killing the app.
- *  3. Fatal crashes are written to disk; 3 crashes within 2 minutes starts the next launch in Safe Mode.
- */
+/** Three-layer crash shield. */
 private object CrashGuard {
     private var installed = false
     private var shieldInstalled = false
@@ -506,7 +502,7 @@ class MainActivity : AppCompatActivity() {
     private var unlockInFlight = false
     private var backgroundAt = 0L
 
-    // ----- v8 resilience & anti-block state -----
+    // ----- v8.1 resilience & anti-block state -----
     private lateinit var statusStrip: TextView
     private var safeMode = false
     @Volatile
@@ -1289,7 +1285,7 @@ class MainActivity : AppCompatActivity() {
     private val cleanChromeUa: String by lazy {
         val raw = runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull().orEmpty()
         if (raw.isBlank()) {
-            mobileUserAgents[0]
+            mobileUserAgents[2]
         } else {
             raw.replace("; wv)", ")")
                 .replace("; wv;", ";")
@@ -1449,7 +1445,7 @@ class MainActivity : AppCompatActivity() {
             text = when {
                 sysVpn -> "System VPN connected (auto priority)"
                 proxyOn -> "In-app proxy active"
-                else -> "Direct network"
+                else -> "Direct network (Same IP warning)"
             }
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
@@ -1461,7 +1457,7 @@ class MainActivity : AppCompatActivity() {
             text = when {
                 sysVpn -> "System VPN carries all traffic. In-app proxy is off to avoid double-routing.$ipHint"
                 proxyOn -> "Traffic goes through $proxyRule. Auto-disables when a system VPN turns on.$ipHint"
-                else -> "Tip: Use a distinct IP per account when creating new Meta accounts.$ipHint"
+                else -> "Meta limits new sign-ups to 1–2 per IP. Switch VPN server or toggle Mobile Data Airplane Mode ON 5s -> OFF before creating a new account.$ipHint"
             }
             textSize = 11f
             setTextColor(Color.parseColor("#A1A1AA"))
@@ -1529,7 +1525,6 @@ class MainActivity : AppCompatActivity() {
         btnIp.setOnClickListener { checkLiveIpInfo() }
     }
 
-    /** Loads the IP-check page inside a WebView so it follows the exact proxy / VPN path as tabs. */
     @SuppressLint("SetJavaScriptEnabled")
     private fun checkLiveIpInfo() {
         toast("Checking live connection...")
@@ -3023,7 +3018,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private inner class BlobBridge {
+    private inner class BlobBridge(private val slot: Int) {
         @JavascriptInterface
         fun saveBase64File(token: String, base64Data: String, mimeType: String, fileName: String) {
             if (!consumeBlobToken(token)) return
@@ -3038,6 +3033,19 @@ class MainActivity : AppCompatActivity() {
         fun fail(token: String, reason: String) {
             if (!consumeBlobToken(token)) return
             mainHandler.post { toast("Download failed: " + reason.take(60)) }
+        }
+
+        @JavascriptInterface
+        fun onSignupBlocked() {
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (signupBlockedSlot == slot) return@post
+                signupBlockedSlot = slot
+                if (slot == activeSlot) {
+                    refreshStatusStrip()
+                    showMetaSignupAssistant()
+                }
+            }
         }
     }
 
@@ -3250,7 +3258,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Prevent Android WebView from leaking X-Requested-With: <packageName>
+        // 1. Strip X-Requested-With: <packageName> header
         runCatching {
             if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
                 @Suppress("DEPRECATION")
@@ -3258,14 +3266,123 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Clean browser navigator signals before page scripts run
+        // 2. Replace "Android WebView" in Sec-CH-UA HTTP Client Hints with "Google Chrome"
+        val chromeMatch = Regex("Chrome/(\\d+)\\.([\\d.]+)").find(slotUa)
+        val chromeMajor = chromeMatch?.groupValues?.getOrNull(1) ?: "134"
+        val chromeFull = if (chromeMatch != null) "$chromeMajor.${chromeMatch.groupValues[2]}" else "134.0.0.0"
+
+        runCatching {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
+                val brands = listOf(
+                    UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand("Chromium")
+                        .setMajorVersion(chromeMajor)
+                        .setFullVersion(chromeFull)
+                        .build(),
+                    UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand("Google Chrome")
+                        .setMajorVersion(chromeMajor)
+                        .setFullVersion(chromeFull)
+                        .build(),
+                    UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand("Not-A.Brand")
+                        .setMajorVersion("99")
+                        .setFullVersion("99.0.0.0")
+                        .build()
+                )
+                val meta = UserAgentMetadata.Builder()
+                    .setBrandVersionList(brands)
+                    .setFullVersion(chromeFull)
+                    .setPlatform(if (isSlotDesktop(slot)) "Windows" else "Android")
+                    .setPlatformVersion(if (isSlotDesktop(slot)) "10.0.0" else Build.VERSION.RELEASE)
+                    .setModel(if (isSlotDesktop(slot)) "" else Build.MODEL)
+                    .setMobile(!isSlotDesktop(slot))
+                    .build()
+                WebSettingsCompat.setUserAgentMetadata(wv.settings, meta)
+            }
+        }
+
+        // 3. Spoof navigator.userAgentData, per-account Canvas hash, and watch for Meta sign-up block modal
         runCatching {
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                val slotSeed = (getSlotProfileName(slot).hashCode() and 0x7FFFFFFF) % 251 + 1
+                val isMobileJs = if (isSlotDesktop(slot)) "false" else "true"
+                val platformJs = JSONObject.quote(if (isSlotDesktop(slot)) "Windows" else "Android")
+                val modelJs = JSONObject.quote(if (isSlotDesktop(slot)) "" else Build.MODEL)
+                val platformVerJs = JSONObject.quote(if (isSlotDesktop(slot)) "10.0.0" else Build.VERSION.RELEASE)
+                val qMajor = JSONObject.quote(chromeMajor)
+                val qFull = JSONObject.quote(chromeFull)
+
                 val initJs = """
-                    try {
-                        Object.defineProperty(navigator, 'webdriver', { get: function() { return false; } });
-                        if (!window.chrome) { window.chrome = { runtime: {} }; }
-                    } catch (e) {}
+                    (function() {
+                        try {
+                            Object.defineProperty(navigator, 'webdriver', { get: function() { return false; } });
+                            if (!window.chrome) { window.chrome = { runtime: {} }; }
+
+                            var cleanBrands = [
+                                { brand: 'Chromium', version: $qMajor },
+                                { brand: 'Google Chrome', version: $qMajor },
+                                { brand: 'Not-A.Brand', version: '99' }
+                            ];
+                            var fullBrands = [
+                                { brand: 'Chromium', version: $qFull },
+                                { brand: 'Google Chrome', version: $qFull },
+                                { brand: 'Not-A.Brand', version: '99.0.0.0' }
+                            ];
+                            var fakeUaData = {
+                                brands: cleanBrands,
+                                mobile: $isMobileJs,
+                                platform: $platformJs,
+                                getHighEntropyValues: function(hints) {
+                                    return Promise.resolve({
+                                        brands: cleanBrands,
+                                        fullVersionList: fullBrands,
+                                        mobile: $isMobileJs,
+                                        model: $modelJs,
+                                        platform: $platformJs,
+                                        platformVersion: $platformVerJs,
+                                        uaFullVersion: $qFull
+                                    });
+                                },
+                                toJSON: function() {
+                                    return { brands: cleanBrands, mobile: $isMobileJs, platform: $platformJs };
+                                }
+                            };
+                            Object.defineProperty(navigator, 'userAgentData', { get: function() { return fakeUaData; } });
+
+                            var seed = $slotSeed;
+                            var origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+                            HTMLCanvasElement.prototype.toDataURL = function() {
+                                try {
+                                    var ctx = this.getContext('2d');
+                                    if (ctx && this.width > 0 && this.height > 0) {
+                                        var img = ctx.getImageData(0, 0, 1, 1);
+                                        img.data[0] = (img.data[0] ^ (seed & 3));
+                                        ctx.putImageData(img, 0, 0);
+                                    }
+                                } catch (e) {}
+                                return origToDataURL.apply(this, arguments);
+                            };
+
+                            var notified = false;
+                            function scanForBlock() {
+                                if (notified) return;
+                                var body = document.body;
+                                if (!body) return;
+                                var t = (body.innerText || '').toLowerCase();
+                                if (t.indexOf("can't create a new account at the moment") !== -1 ||
+                                    t.indexOf("cannot create a new account at the moment") !== -1) {
+                                    notified = true;
+                                    if (window.MuseBlobBridge && window.MuseBlobBridge.onSignupBlocked) {
+                                        window.MuseBlobBridge.onSignupBlocked();
+                                    }
+                                }
+                            }
+                            var obs = new MutationObserver(function() { scanForBlock(); });
+                            obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+                            setInterval(scanForBlock, 1500);
+                        } catch (e) {}
+                    })();
                 """.trimIndent()
                 WebViewCompat.addDocumentStartJavaScript(wv, initJs, setOf("*"))
             }
@@ -3278,7 +3395,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         runCatching {
-            wv.addJavascriptInterface(BlobBridge(), "MuseBlobBridge")
+            wv.addJavascriptInterface(BlobBridge(slot), "MuseBlobBridge")
         }
 
         wv.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
@@ -3547,7 +3664,7 @@ class MainActivity : AppCompatActivity() {
         updateNavState()
     }
 
-    // ==================== V8: RESILIENCE, META SIGN-UP ASSISTANT & PRODUCTIVITY ====================
+    // ==================== V8.1: RESILIENCE, META SIGN-UP ASSISTANT & PRODUCTIVITY ====================
 
     private class PaletteItem(val icon: String, val title: String, val sub: String, val run: () -> Unit)
 
@@ -3569,7 +3686,7 @@ class MainActivity : AppCompatActivity() {
                 statusStrip.visibility = View.VISIBLE
             }
             signupBlockedSlot == activeSlot -> {
-                statusStrip.text = "🧭  Meta blocked new sign-up here — tap to create in Chrome or check IP"
+                statusStrip.text = "🧭  Meta IP/Sign-up limit — tap here to create in Chrome or rotate IP"
                 statusStrip.setTextColor(Color.parseColor("#FDE68A"))
                 statusStrip.setBackgroundColor(Color.parseColor("#33260A"))
                 statusStrip.visibility = View.VISIBLE
@@ -3612,35 +3729,34 @@ class MainActivity : AppCompatActivity() {
 
     private fun showMetaSignupAssistant() {
         val slot = activeSlot
-        val currentUrl = webViews[slot]?.url ?: defaultUrl
-        val lastIp = prefs.getString("slot_last_ip_$slot", null) ?: "Not checked yet"
+        val currentUrl = webViews[slot]?.url ?: "https://auth.meta.com"
+        val ipMode = if (isSystemVpnConnected) "System VPN ON" else "DIRECT (Same IP across apps!)"
 
         val msg = listOf(
-            "Meta's sign-up server blocks embedded WebViews or repeated sign-ups from the same IP.",
+            "Why Meta blocked 'Confirm':",
+            "• Your connection is $ipMode — Meta blocks new sign-ups after 1–2 accounts on the same IP.",
+            "• Meta's registration server also requires Google Play Integrity (real Chrome) on flagged IPs.",
             "",
-            "Active Protections in v8.0:",
-            "• Chrome-Clean UA (no '; wv' marker): ${if (genuineIdentity()) "ON" else "OFF"}",
-            "• X-Requested-With stripped: ON",
-            "• Last checked IP on ${getSlotName(slot)}: $lastIp",
-            "",
-            "Fastest Fix:",
-            "1. Tap 'Create in Chrome' below (passes Google Play Integrity).",
-            "2. Finish creating the Meta account in Chrome.",
-            "3. Return here and tap 'Fill' to sign in inside this isolated account."
+            "2 Ways to Create Immediately:",
+            "1. Rotate IP first: Switch VPN server (or toggle Mobile Data Airplane Mode ON 5s -> OFF), then tap Retry.",
+            "2. Or tap 'Create in Chrome' below -> finish sign-up in Chrome -> come back here and sign in (login is never blocked!)."
         ).joinToString("\n")
 
         showCard(
-            title = "🧭 Meta Sign-Up Assistant",
+            title = "🧭 Meta Sign-Up Bypass",
             message = msg,
             buttons = listOf(
                 DlgBtn("Close", "#A1A1AA"),
-                DlgBtn("Check IP", "#A5B4FC") { checkLiveIpInfo() },
+                DlgBtn("VPN / IP", "#A5B4FC") { showNetworkControlDialog() },
                 DlgBtn("Create in Chrome", "#34D399") {
                     awaitingExternalSignupSlot = slot
                     try {
-                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl)))
+                        val chromeIntent = Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl)).apply {
+                            setPackage("com.android.chrome")
+                        }
+                        startActivity(chromeIntent)
                     } catch (_: Exception) {
-                        toast("No external browser found")
+                        runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl))) }
                     }
                 }
             )
@@ -3708,7 +3824,6 @@ class MainActivity : AppCompatActivity() {
         prefs.edit().putString("slot_hist_$slot", trimmed.toString()).apply()
     }
 
-    /** Newest first: title to url. */
     private fun readList(key: String): List<Pair<String, String>> {
         return try {
             val arr = JSONArray(prefs.getString(key, "[]") ?: "[]")
@@ -3927,36 +4042,27 @@ class MainActivity : AppCompatActivity() {
         val fmt = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US)
         val sb = StringBuilder()
         val versionName = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "?"
-        sb.append("App: $instanceDisplayName v$versionName\n")
+        sb.append("App: $instanceDisplayName v$versionName (pkg: $packageName)\n")
         sb.append("Device: ${Build.MANUFACTURER} ${Build.MODEL} • API ${Build.VERSION.SDK_INT}\n")
         val wvPkg = runCatching { WebViewCompat.getCurrentWebViewPackage(this) }.getOrNull()
         sb.append("WebView: ${if (wvPkg != null) "${wvPkg.packageName} ${wvPkg.versionName}" else "UNAVAILABLE"}\n")
         sb.append("Isolated profiles: ${if (multiProfile()) "OK" else "NOT SUPPORTED"}\n")
-        sb.append("Proxy override: ${if (proxySupported()) "OK" else "NOT SUPPORTED"}\n")
+        sb.append("Client Hints (Sec-CH-UA): ${if (runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA) }.getOrDefault(false)) "Chrome Spoofed" else "Default"}\n")
         val reqWithOk = runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST) }.getOrDefault(false)
         sb.append("X-Requested-With stripped: ${if (reqWithOk) "OK" else "NOT SUPPORTED"}\n")
         val keyOk = runCatching {
             val enc = VaultCrypto.encrypt("health-check")
             VaultCrypto.isEncrypted(enc) && VaultCrypto.decrypt(enc) == "health-check"
         }.getOrDefault(false)
-        sb.append("Vault encryption: ${if (keyOk) "OK" else "FAILED (stored as plain text)"}\n")
-        sb.append("Screen lock: ${if (deviceIsSecure()) "set" else "not set"}\n")
+        sb.append("Vault encryption: ${if (keyOk) "OK" else "FAILED"}\n")
         sb.append("Internet: ${if (isOnline) "online" else "OFFLINE"} • System VPN: ${if (isSystemVpnConnected) "ON" else "off"}\n")
-        sb.append("In-app proxy: ${if (isInternalProxyEnabled() && normalizeProxy(getCustomProxyRule()) != null) "ON" else "off"}\n")
-        sb.append("Accounts: ${slotOrder.size} total • ${webViews.size} warm\n")
-        val pending = prefs.getStringSet("pending_profile_delete", emptySet())?.size ?: 0
-        sb.append("Profile deletions queued: $pending\n")
-        sb.append("Safe mode: ${if (safeMode) "ON (this launch)" else "off"}\n")
-        sb.append("Muse-only lock: ${if (museOnly()) "ON" else "off"} • Sessions stored: ${slotOrder.count { hasSession(it) }}/${slotOrder.size}\n")
-        sb.append("Identity: ${if (genuineIdentity()) "Chrome-Clean UA (no wv)" else "per-account variety"}\n")
+        sb.append("Accounts: ${slotOrder.size} total • ${webViews.size} warm • Sessions: ${slotOrder.count { hasSession(it) }}/${slotOrder.size}\n")
         sb.append("UA: ${getSlotUserAgent(activeSlot).take(120)}\n")
-        sb.append("Crash shield: ${if (prefs.getBoolean("crash_shield", true)) "ON" else "OFF"}\n")
 
         val crashes = CrashGuard.crashes(prefs)
         sb.append("\nFatal crashes logged: ${crashes.size}\n")
         crashes.take(3).forEach { c ->
             sb.append("• ${fmt.format(Date(c.optLong("t")))} ${c.optString("msg")}\n")
-            c.optString("stack").lines().drop(1).take(3).forEach { sb.append("    ${it.trim()}\n") }
         }
         val softs = CrashGuard.softs(prefs)
         sb.append("\nBlocked errors (app kept running): ${softs.size}\n")
@@ -4025,7 +4131,7 @@ class MainActivity : AppCompatActivity() {
             val next = !prefs.getBoolean("crash_shield", true)
             prefs.edit().putBoolean("crash_shield", next).apply()
             btnShield.text = if (next) "Shield: ON" else "Shield: OFF"
-            toast(if (next) "Crash shield ON" else "Crash shield OFF (app may close on errors)")
+            toast(if (next) "Crash shield ON" else "Crash shield OFF")
         }
         btnClear.setOnClickListener {
             CrashGuard.clear(prefs)
@@ -4099,8 +4205,6 @@ class MainActivity : AppCompatActivity() {
         val state = if (hasSession(slot)) "session stored" else "signed out"
         return (if (mail.isNotBlank()) mail else "no email saved") + " • " + state
     }
-
-    // ----- one-tap sign in + 2FA OTP fill -----
 
     private fun showQuickCredentialPicker(slot: Int) {
         val mail = getSlotEmail(slot)
@@ -4198,8 +4302,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ----- video tools -----
-
     private fun runVideoJs(body: String) {
         val wv = webViews[activeSlot] ?: return
         val js = "(function(){function all(d){var a=Array.prototype.slice.call(d.querySelectorAll('video'));" +
@@ -4236,8 +4338,6 @@ class MainActivity : AppCompatActivity() {
         showSheet("🎬 Video tools • ${getSlotName(activeSlot)}", acts)
     }
 
-    // ----- essential tools menu (simple) -----
-
     private fun showQuickToolsMenu() {
         val slot = activeSlot
         val savedNow = isBookmarked(webViews[slot]?.url)
@@ -4259,8 +4359,6 @@ class MainActivity : AppCompatActivity() {
         val prev = recentUsageOrder.lastOrNull { it != activeSlot && slotOrder.contains(it) }
         if (prev == null) toast("No previous account yet") else switchAccount(prev, forceNewLoad = false)
     }
-
-    // ----- account order & bulk actions -----
 
     private fun rebuildAccountBar() {
         resetAccountBar()
@@ -4297,8 +4395,6 @@ class MainActivity : AppCompatActivity() {
         toast("Signed out of all accounts")
     }
 
-    // ----- links from other apps: choose the account -----
-
     private fun extractMuseUrl(text: String?): String? {
         if (text.isNullOrBlank()) return null
         val found = Regex("https?://[^\\s]+").find(text) ?: return null
@@ -4326,8 +4422,6 @@ class MainActivity : AppCompatActivity() {
         showPickList("Open in which account?", items, "No accounts yet.")
     }
 
-    // ----- welcome tour -----
-
     private fun showWelcomeIfNeeded() {
         if (prefs.getBoolean("welcome_v8", false)) return
         prefs.edit().putBoolean("welcome_v8", true).apply()
@@ -4340,8 +4434,8 @@ class MainActivity : AppCompatActivity() {
                 "Every account has its own isolated cookies, storage and login session. Green dots on bottom tabs show which accounts are signed in. Long-press any account to edit name, email, password, 2FA key and colour.",
             "🔑  One-tap login & 2FA Authenticator" to
                 "Save your email, password and optional 2FA secret key (AES-256 encrypted). Tap the green Fill chip to auto-fill login forms or live 6-digit 2FA codes.",
-            "🧭  Chrome-Clean Identity & Sign-Up Helper" to
-                "v8.0 strips WebView markers ('; wv' and 'X-Requested-With') so pages see standard Chrome. If Meta ever blocks a new sign-up on your IP, tap the top banner to create in Chrome and sign in here.",
+            "🧭  Chrome Client-Hints & Sign-Up Bypass" to
+                "v8.1 spoofs Chrome Client Hints (Sec-CH-UA) and watches for Meta's sign-up block modal. If Meta rate-limits your IP, rotate VPN/Airplane mode or create in Chrome and sign in here.",
             "🎬  Built for video & safety" to
                 "Fullscreen rotates to landscape and keeps the screen awake. Use ⌘ in the top bar for instant search across accounts, 2FA codes, history and saved pages."
         )
@@ -4357,8 +4451,6 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    // ----- hardened blob bridge -----
-
     private fun newBlobToken(): String {
         val token = UUID.randomUUID().toString()
         val now = SystemClock.elapsedRealtime()
@@ -4372,8 +4464,6 @@ class MainActivity : AppCompatActivity() {
         return SystemClock.elapsedRealtime() - issued <= 120_000L
     }
 
-    // ----- genuine browser identity -----
-
     private fun genuineIdentity(): Boolean = prefs.getBoolean("genuine_identity", true)
 
     private fun toggleGenuineIdentity() {
@@ -4381,7 +4471,7 @@ class MainActivity : AppCompatActivity() {
         webViews.keys.toList().forEach { discardWebView(it) }
         switchAccount(activeSlot, forceNewLoad = false)
         toast(
-            if (genuineIdentity()) "Chrome-Clean UA ON — uses real device Chrome identity without '; wv'"
+            if (genuineIdentity()) "Chrome-Clean UA & Sec-CH-UA ON"
             else "Per-account identity variety ON"
         )
     }
