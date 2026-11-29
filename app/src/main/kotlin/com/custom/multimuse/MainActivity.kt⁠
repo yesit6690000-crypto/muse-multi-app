@@ -2385,7 +2385,7 @@ class MainActivity : AppCompatActivity() {
         }
         acts += Act("🔠", "Text size $zoom%") { cycleTextZoom(slot) }
         acts += Act("📤", "Share link") { shareCurrentUrl() }
-        acts += Act("🌍", "Open in Chrome") { openInExternalBrowser() }
+        acts += Act("🦁", "Open in Brave / Via") { openInExternalBrowser() }
         acts += Act("📋", "Copy link") {
             webViews[slot]?.url?.let { copyToClipboard("Page URL", it) }
         }
@@ -2445,13 +2445,56 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun openInExternalBrowser() {
-        val url = webViews[activeSlot]?.url ?: defaultUrl
+    private fun openInBraveOrVia(url: String) {
+        val candidates = listOf(
+            "Brave" to "com.brave.browser",
+            "Via" to "mark.via.gp",
+            "Via" to "mark.via"
+        )
+        val installed = candidates.filter { (_, pkg) ->
+            Intent(Intent.ACTION_VIEW, Uri.parse(url)).setPackage(pkg)
+                .resolveActivity(packageManager) != null
+        }.distinctBy { it.first }
+
+        fun launchPkg(pkg: String) {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                setPackage(pkg)
+            }
+            startActivity(intent)
+        }
+
+        when {
+            installed.size == 1 -> {
+                runCatching { launchPkg(installed.first().second) }
+                    .onFailure { openBrowserChooser(url) }
+            }
+            installed.size > 1 -> {
+                showCard(
+                    title = "Open in Browser",
+                    message = "Select Brave or Via browser:",
+                    buttons = listOf(
+                        DlgBtn("Cancel", "#A1A1AA"),
+                        DlgBtn(installed[0].first, "#F59E0B") { launchPkg(installed[0].second) },
+                        DlgBtn(installed[1].first, "#34D399") { launchPkg(installed[1].second) }
+                    )
+                )
+            }
+            else -> openBrowserChooser(url)
+        }
+    }
+
+    private fun openBrowserChooser(url: String) {
         try {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            startActivity(Intent.createChooser(viewIntent, "Open with Brave or Via"))
         } catch (_: Exception) {
             toast("No browser found")
         }
+    }
+
+    private fun openInExternalBrowser() {
+        val url = webViews[activeSlot]?.url ?: defaultUrl
+        openInBraveOrVia(url)
     }
 
     private fun copyToClipboard(label: String, text: String, sensitive: Boolean = false) {
@@ -3686,7 +3729,7 @@ class MainActivity : AppCompatActivity() {
                 statusStrip.visibility = View.VISIBLE
             }
             signupBlockedSlot == activeSlot -> {
-                statusStrip.text = "🧭  Meta IP/Sign-up limit — tap here to create in Chrome or rotate IP"
+                statusStrip.text = "🧭  Meta IP/Sign-up limit — tap here to create in Brave / Via or rotate IP"
                 statusStrip.setTextColor(Color.parseColor("#FDE68A"))
                 statusStrip.setBackgroundColor(Color.parseColor("#33260A"))
                 statusStrip.visibility = View.VISIBLE
@@ -3735,11 +3778,11 @@ class MainActivity : AppCompatActivity() {
         val msg = listOf(
             "Why Meta blocked 'Confirm':",
             "• Your connection is $ipMode — Meta blocks new sign-ups after 1–2 accounts on the same IP.",
-            "• Meta's registration server also requires Google Play Integrity (real Chrome) on flagged IPs.",
+            "• Meta's registration server also checks full browser integrity on flagged IPs.",
             "",
             "2 Ways to Create Immediately:",
             "1. Rotate IP first: Switch VPN server (or toggle Mobile Data Airplane Mode ON 5s -> OFF), then tap Retry.",
-            "2. Or tap 'Create in Chrome' below -> finish sign-up in Chrome -> come back here and sign in (login is never blocked!)."
+            "2. Or tap 'Create in Brave / Via' below -> finish sign-up in Brave or Via -> come back here and sign in (login is never blocked!)."
         ).joinToString("\n")
 
         showCard(
@@ -3748,16 +3791,9 @@ class MainActivity : AppCompatActivity() {
             buttons = listOf(
                 DlgBtn("Close", "#A1A1AA"),
                 DlgBtn("VPN / IP", "#A5B4FC") { showNetworkControlDialog() },
-                DlgBtn("Create in Chrome", "#34D399") {
+                DlgBtn("Create in Brave / Via", "#34D399") {
                     awaitingExternalSignupSlot = slot
-                    try {
-                        val chromeIntent = Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl)).apply {
-                            setPackage("com.android.chrome")
-                        }
-                        startActivity(chromeIntent)
-                    } catch (_: Exception) {
-                        runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl))) }
-                    }
+                    openInBraveOrVia(currentUrl)
                 }
             )
         )
@@ -3975,7 +4011,7 @@ class MainActivity : AppCompatActivity() {
         readList("slot_hist_$slot").forEach { (t, u) ->
             items += PaletteItem("🕘", t.ifBlank { hostOf(u) ?: u }, u) { webViews[slot]?.loadUrl(u) }
         }
-        items += PaletteItem("🧭", "Meta Sign-Up Assistant", "Fix account creation blocks & Chrome handoff") { showMetaSignupAssistant() }
+        items += PaletteItem("🧭", "Meta Sign-Up Assistant", "Fix account creation blocks & Brave/Via handoff") { showMetaSignupAssistant() }
         items += PaletteItem("🩺", "Health Center", "Diagnostics, crash log, repair") { showHealthCenter() }
         items += PaletteItem("🌐", "Network & VPN", "Proxy, system VPN, live IP collision check") { showNetworkControlDialog() }
         items += PaletteItem("🔎", "Find in page", "Search text on this page") { openFindBar() }
@@ -4434,8 +4470,8 @@ class MainActivity : AppCompatActivity() {
                 "Every account has its own isolated cookies, storage and login session. Green dots on bottom tabs show which accounts are signed in. Long-press any account to edit name, email, password, 2FA key and colour.",
             "🔑  One-tap login & 2FA Authenticator" to
                 "Save your email, password and optional 2FA secret key (AES-256 encrypted). Tap the green Fill chip to auto-fill login forms or live 6-digit 2FA codes.",
-            "🧭  Chrome Client-Hints & Sign-Up Bypass" to
-                "v8.1 spoofs Chrome Client Hints (Sec-CH-UA) and watches for Meta's sign-up block modal. If Meta rate-limits your IP, rotate VPN/Airplane mode or create in Chrome and sign in here.",
+            "🧭  Chrome Client-Hints & Brave / Via Bypass" to
+                "v8.1 spoofs Chrome Client Hints (Sec-CH-UA) and watches for Meta's sign-up block modal. If Meta rate-limits your IP, rotate VPN/Airplane mode or create in Brave / Via and sign in here.",
             "🎬  Built for video & safety" to
                 "Fullscreen rotates to landscape and keeps the screen awake. Use ⌘ in the top bar for instant search across accounts, 2FA codes, history and saved pages."
         )
@@ -4542,7 +4578,7 @@ class MainActivity : AppCompatActivity() {
                 awaitingExternalSignupSlot = -1
                 signupBlockedSlot = -1
                 refreshStatusStrip()
-                toast("Back from Chrome — sign in with your new account", true)
+                toast("Back from Brave / Via — sign in with your new account", true)
             }
         }
     }
