@@ -33,7 +33,7 @@
         android:largeHeap="true"
         android:enableOnBackInvokedCallback="true"
         android:icon="@drawable/app_logo"
-        android:label="Muse 4"
+        android:label="${appName}"
         android:theme="@style/Theme.AppCompat.DayNight.NoActionBar"
         android:usesCleartextTraffic="true">
 
