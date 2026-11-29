@@ -3,16 +3,20 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val rawAppNum = (project.findProperty("appNum") as String?)?.trim().orEmpty()
+val appNum = rawAppNum.replace(Regex("[^A-Za-z0-9]"), "").ifEmpty { "5" }
+
 android {
     namespace = "com.custom.multimuse"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.custom.multimuse"
+        applicationId = "com.custom.multimuse.m$appNum"
         minSdk = 24
         targetSdk = 35
         versionCode = 9
         versionName = "8.0"
+        manifestPlaceholders["appName"] = "Muse $appNum"
     }
 
     buildTypes {
