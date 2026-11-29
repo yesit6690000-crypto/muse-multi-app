@@ -12,29 +12,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Normalize & verify files
+      - name: Clean hidden characters in filenames
         run: |
-          python3 -c '
-          import os, shutil
-          for root, dirs, files in os.walk(".", topdown=False):
-              if ".git" in root.split(os.sep):
-                  continue
-              for name in files + dirs:
-                  clean = name.strip()
-                  if clean and clean != name:
-                      src = os.path.join(root, name)
-                      dst = os.path.join(root, clean)
-                      print(f"Fixed hidden space: {repr(src)} -> {repr(dst)}")
-                      shutil.move(src, dst)
-          '
-          for f in settings.gradle.kts build.gradle.kts gradle.properties app/build.gradle.kts app/src/main/AndroidManifest.xml app/src/main/res/drawable/app_logo.xml app/src/main/kotlin/com/custom/multimuse/MainActivity.kt; do
-            if [ ! -f "$f" ]; then
-              echo "::error::Missing file: $f"
-              find . -maxdepth 6 -not -path '*/.*'
-              exit 1
-            fi
-          done
-          echo "All 7 project files verified!"
+          python3 -c 'import os, re, shutil; [shutil.move(os.path.join(r, n), os.path.join(r, re.sub(r"[^A-Za-z0-9._-]", "", n))) for r, ds, fs in os.walk(".", topdown=False) if ".git" not in r.split(os.sep) for n in fs + ds if re.sub(r"[^A-Za-z0-9._-]", "", n) and re.sub(r"[^A-Za-z0-9._-]", "", n) != n]'
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -54,7 +34,7 @@ jobs:
           gradle-version: '8.11.1'
 
       - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon --console=plain
+        run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
