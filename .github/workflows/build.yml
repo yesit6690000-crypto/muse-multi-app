@@ -12,11 +12,25 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Verify project files
+      - name: Normalize & verify files
         run: |
+          python3 -c '
+          import os, shutil
+          for root, dirs, files in os.walk(".", topdown=False):
+              if ".git" in root.split(os.sep):
+                  continue
+              for name in files + dirs:
+                  clean = name.strip()
+                  if clean and clean != name:
+                      src = os.path.join(root, name)
+                      dst = os.path.join(root, clean)
+                      print(f"Fixed hidden space: {repr(src)} -> {repr(dst)}")
+                      shutil.move(src, dst)
+          '
           for f in settings.gradle.kts build.gradle.kts gradle.properties app/build.gradle.kts app/src/main/AndroidManifest.xml app/src/main/res/drawable/app_logo.xml app/src/main/kotlin/com/custom/multimuse/MainActivity.kt; do
             if [ ! -f "$f" ]; then
               echo "::error::Missing file: $f"
+              find . -maxdepth 6 -not -path '*/.*'
               exit 1
             fi
           done
