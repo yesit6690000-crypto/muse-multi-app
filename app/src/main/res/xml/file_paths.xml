@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<paths xmlns:android="http://schemas.android.com/apk/res/android">
-    <external-path name="external_files" path="." />
+<!-- Restricted on purpose: only the Muse download folder, app-private downloads and cache are shareable.
+     (The old fix-pack exposed the whole external storage root.) -->
+<paths>
+    <external-path name="muse_downloads" path="Download/Muse/" />
     <external-files-path name="app_downloads" path="Download/" />
-    <cache-path name="shared_cache" path="." />
+    <cache-path name="muse_cache" path="shared/" />
 </paths>

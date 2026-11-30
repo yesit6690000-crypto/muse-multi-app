@@ -11,18 +11,47 @@ on:
         default: '5'
         type: string
 
+permissions:
+  contents: read
+
+concurrency:
+  group: build-muse-${{ github.ref }}-${{ github.event.inputs.app_number || 'default' }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       APP_NUM: ${{ github.event.inputs.app_number || '5' }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Validate app number
+        run: |
+          if ! [[ "${APP_NUM}" =~ ^[A-Za-z0-9]{1,6}$ ]]; then
+            echo "::error::App number must be 1-6 letters or digits (got '${APP_NUM}')"
+            exit 1
+          fi
+
       - name: Clean hidden characters in filenames
         run: |
-          python3 -c 'import os, re, shutil; [shutil.move(os.path.join(r, n), os.path.join(r, re.sub(r"[^A-Za-z0-9._-]", "", n))) for r, ds, fs in os.walk(".", topdown=False) if ".git" not in r.split(os.sep) for n in fs + ds if re.sub(r"[^A-Za-z0-9._-]", "", n) and re.sub(r"[^A-Za-z0-9._-]", "", n) != n]'
+          python3 - <<'PY'
+          import os, re
+          bad = re.compile(r"[^A-Za-z0-9._-]")
+          for root, dirs, files in os.walk(".", topdown=False):
+              if ".git" in root.split(os.sep):
+                  continue
+              for name in files + dirs:
+                  clean = bad.sub("", name)
+                  if clean and clean != name:
+                      src = os.path.join(root, name)
+                      dst = os.path.join(root, clean)
+                      if not os.path.exists(dst):
+                          os.rename(src, dst)
+                          print("renamed:", repr(name), "->", clean)
+          PY
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -32,10 +61,10 @@ jobs:
 
       - name: Configure pre-installed Android SDK licenses
         run: |
-          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           mkdir -p "$SDK_DIR/licenses"
-          printf "\n24333f8a63b6825ea9c5514f83c2829b004d1fee" > "$SDK_DIR/licenses/android-sdk-license"
-          printf "\n84831b9409646a918e30573bab4c9c91346d8abd" > "$SDK_DIR/licenses/android-sdk-preview-license"
+          printf "\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n" > "$SDK_DIR/licenses/android-sdk-license"
+          printf "\n84831b9409646a918e30573bab4c9c91346d8abd\n" > "$SDK_DIR/licenses/android-sdk-preview-license"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -45,8 +74,13 @@ jobs:
       - name: Build Muse ${{ env.APP_NUM }} APK
         run: gradle assembleDebug -PappNum="${APP_NUM}" --no-daemon --stacktrace
 
+      - name: Name the APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk "Muse-${APP_NUM}-v9.apk"
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: Muse-${{ env.APP_NUM }}-v8.2-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: Muse-${{ env.APP_NUM }}-v9-APK
+          path: Muse-${{ env.APP_NUM }}-v9.apk
+          if-no-files-found: error
+          retention-days: 30

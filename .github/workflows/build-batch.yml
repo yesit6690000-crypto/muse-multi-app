@@ -1,0 +1,122 @@
+name: Build Multiple Muse APKs (Batch Matrix)
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_numbers:
+        description: 'Comma-separated App Numbers (e.g. 4,5,6 or 4,5,6,7)'
+        required: true
+        default: '4,5,6'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-muse-batch-${{ github.ref }}-${{ github.event.inputs.app_numbers || '4,5,6' }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.parse.outputs.matrix }}
+    steps:
+      - name: Parse and validate app numbers
+        id: parse
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          raw = os.environ.get("INPUT_NUMS", "4,5,6")
+          items = [x.strip() for x in raw.split(",") if x.strip()]
+          if not items or len(items) > 12:
+              raise SystemExit("::error::Provide 1 to 12 comma-separated app numbers (e.g. 4,5,6)")
+          cleaned = []
+          for item in items:
+              if not re.fullmatch(r"[A-Za-z0-9]{1,6}", item):
+                  raise SystemExit(f"::error::Invalid app number '{item}' (must be 1-6 letters/digits)")
+              if item not in cleaned:
+                  cleaned.append(item)
+          matrix_json = json.dumps(cleaned)
+          print("Parsed matrix:", matrix_json)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={matrix_json}\n")
+          PY
+        env:
+          INPUT_NUMS: ${{ github.event.inputs.app_numbers }}
+
+  build-apk:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        app_num: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Purge invisible Unicode filenames & legacy conflicts
+        run: |
+          python3 - <<'PY'
+          import os, re, shutil
+          bad = re.compile(r"[^A-Za-z0-9._-]")
+          for root, dirs, files in os.walk(".", topdown=False):
+              if ".git" in root.split(os.sep):
+                  continue
+              for name in files:
+                  clean = bad.sub("", name)
+                  if clean != name:
+                      src = os.path.join(root, name)
+                      dst = os.path.join(root, clean)
+                      if not clean or os.path.exists(dst):
+                          os.remove(src)
+                          print("removed duplicate bad file:", repr(src))
+                      else:
+                          os.rename(src, dst)
+                          print("renamed bad file:", repr(src), "->", dst)
+          for legacy in ["app/src/main/java/com/muse/multi", "app/src/main/kotlin/com/custom/multimuse/webview"]:
+              if os.path.exists(legacy):
+                  shutil.rmtree(legacy, ignore_errors=True)
+                  print("cleaned legacy dir:", legacy)
+          PY
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Configure pre-installed Android SDK licenses
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          mkdir -p "$SDK_DIR/licenses"
+          printf "\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n" > "$SDK_DIR/licenses/android-sdk-license"
+          printf "\n84831b9409646a918e30573bab4c9c91346d8abd\n" > "$SDK_DIR/licenses/android-sdk-preview-license"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Build Muse ${{ matrix.app_num }} APK
+        run: gradle assembleDebug -PappNum="${{ matrix.app_num }}" --no-daemon --stacktrace
+
+      - name: Package Muse-${{ matrix.app_num }}-v9.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk "Muse-${{ matrix.app_num }}-v9.apk"
+
+      - name: Upload Muse-${{ matrix.app_num }}-v9-APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Muse-${{ matrix.app_num }}-v9-APK
+          path: Muse-${{ matrix.app_num }}-v9.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Write Build Summary
+        run: |
+          echo "### Muse ${{ matrix.app_num }} Built Successfully" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Artifact:** \`Muse-${{ matrix.app_num }}-v9-APK\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Package ID:** \`com.custom.multimuse.m${{ matrix.app_num }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **App Label:** \`Muse ${{ matrix.app_num }}\`" >> "$GITHUB_STEP_SUMMARY"

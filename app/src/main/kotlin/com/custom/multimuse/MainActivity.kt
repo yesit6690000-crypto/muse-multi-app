@@ -2,7 +2,6 @@ package com.custom.multimuse
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.Activity
 import android.app.ActivityManager
 import android.app.Dialog
 import android.app.DownloadManager
@@ -87,16 +86,15 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.webkit.ProfileStore
+import androidx.webkit.ScriptHandler
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.UserAgentMetadata
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
-import com.custom.multimuse.bridge.MuseHardcoreBridge
-import com.custom.multimuse.service.MuseKeepAliveService
-import com.custom.multimuse.webview.MuseJsPayloads
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -115,6 +113,10 @@ import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
+import com.custom.multimuse.bridge.MuseHardcoreBridge
+import com.custom.multimuse.service.MuseKeepAliveService
+import com.custom.multimuse.web.MuseJsPayloads
+import com.custom.multimuse.web.MuseWebHardening
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.Mac
@@ -187,43 +189,68 @@ private object VaultCrypto {
         }
     }
 
-    private fun passKey(pass: String, salt: ByteArray): SecretKeySpec {
-        val spec = PBEKeySpec(pass.toCharArray(), salt, 120_000, 256)
-        val f = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1")
-        return SecretKeySpec(f.generateSecret(spec).encoded, "AES")
+    private const val KDF_SHA1 = "PBKDF2-SHA1-120000"
+    private const val KDF_SHA256 = "PBKDF2-SHA256-310000"
+
+    /** PBKDF2-SHA256 where the platform has it (API 26+), otherwise the legacy SHA-1 profile. */
+    private fun preferredKdf(): String = try {
+        SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+        KDF_SHA256
+    } catch (_: Exception) {
+        KDF_SHA1
+    }
+
+    private fun passKey(pass: String, salt: ByteArray, kdf: String): SecretKeySpec {
+        val algorithm = if (kdf == KDF_SHA256) "PBKDF2WithHmacSHA256" else "PBKDF2WithHmacSHA1"
+        val iterations = if (kdf == KDF_SHA256) 310_000 else 120_000
+        val spec = PBEKeySpec(pass.toCharArray(), salt, iterations, 256)
+        try {
+            val f = SecretKeyFactory.getInstance(algorithm)
+            return SecretKeySpec(f.generateSecret(spec).encoded, "AES")
+        } finally {
+            spec.clearPassword()
+        }
     }
 
     fun encryptWithPassphrase(plain: String, pass: String): String {
         val rnd = SecureRandom()
         val salt = ByteArray(16).also { rnd.nextBytes(it) }
         val iv = ByteArray(12).also { rnd.nextBytes(it) }
+        val kdf = preferredKdf()
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, passKey(pass, salt), GCMParameterSpec(128, iv))
+        cipher.init(Cipher.ENCRYPT_MODE, passKey(pass, salt, kdf), GCMParameterSpec(128, iv))
         val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
         return JSONObject()
             .put("app", "multi-muse")
-            .put("v", 3)
-            .put("kdf", "PBKDF2-SHA1-120000")
+            .put("v", if (kdf == KDF_SHA256) 4 else 3)
+            .put("kdf", kdf)
             .put("salt", b64(salt))
             .put("iv", b64(iv))
             .put("data", b64(ct))
             .toString(2)
     }
 
+    /** Reads both the new SHA-256 envelopes and every older SHA-1 backup (kdf field decides). */
     fun decryptWithPassphrase(envelope: JSONObject, pass: String): String {
+        val kdf = envelope.optString("kdf", KDF_SHA1)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(
             Cipher.DECRYPT_MODE,
-            passKey(pass, unb64(envelope.getString("salt"))),
+            passKey(pass, unb64(envelope.getString("salt")), kdf),
             GCMParameterSpec(128, unb64(envelope.getString("iv")))
         )
         return String(cipher.doFinal(unb64(envelope.getString("data"))), Charsets.UTF_8)
     }
 }
 
-/** Pure-Kotlin RFC 6238 TOTP (6-digit, 30s) generator for built-in per-account 2FA. */
+/**
+ * Pure-Kotlin RFC 6238 TOTP generator for built-in per-account 2FA.
+ * Accepts a raw Base32 secret OR a full otpauth:// URI (digits, period and SHA1/SHA256/SHA512 are honoured).
+ */
 private object TotpAuth {
     private const val ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+    private class Params(val key: ByteArray, val digits: Int, val period: Int, val algo: String)
 
     private fun decodeBase32(raw: String): ByteArray? {
         val clean = raw.uppercase(Locale.US).replace(Regex("[^A-Z2-7]"), "")
@@ -244,22 +271,47 @@ private object TotpAuth {
         return if (out.isEmpty()) null else out.toByteArray()
     }
 
+    private fun parse(raw: String): Params? {
+        val text = raw.trim()
+        if (text.isEmpty()) return null
+        var secret = text
+        var digits = 6
+        var period = 30
+        var algo = "HmacSHA1"
+        if (text.startsWith("otpauth://", ignoreCase = true)) {
+            val uri = runCatching { Uri.parse(text) }.getOrNull() ?: return null
+            secret = uri.getQueryParameter("secret") ?: return null
+            digits = uri.getQueryParameter("digits")?.toIntOrNull()?.takeIf { it in 6..8 } ?: 6
+            period = uri.getQueryParameter("period")?.toIntOrNull()?.takeIf { it in 10..120 } ?: 30
+            algo = when (uri.getQueryParameter("algorithm")?.uppercase(Locale.US)) {
+                "SHA256" -> "HmacSHA256"
+                "SHA512" -> "HmacSHA512"
+                else -> "HmacSHA1"
+            }
+        }
+        val key = decodeBase32(secret) ?: return null
+        return Params(key, digits, period, algo)
+    }
+
     fun generate(secret: String, nowMs: Long = System.currentTimeMillis()): Pair<String, Int>? {
-        val keyBytes = decodeBase32(secret) ?: return null
+        val p = parse(secret) ?: return null
         return try {
-            val step = (nowMs / 1000L) / 30L
-            val remaining = (30L - ((nowMs / 1000L) % 30L)).toInt()
+            val seconds = nowMs / 1000L
+            val step = seconds / p.period
+            val remaining = (p.period - (seconds % p.period)).toInt()
             val msg = ByteBuffer.allocate(8).putLong(step).array()
-            val mac = Mac.getInstance("HmacSHA1")
-            mac.init(SecretKeySpec(keyBytes, "HmacSHA1"))
+            val mac = Mac.getInstance(p.algo)
+            mac.init(SecretKeySpec(p.key, p.algo))
             val hash = mac.doFinal(msg)
             val offset = hash[hash.size - 1].toInt() and 0x0F
             val binary = ((hash[offset].toInt() and 0x7F) shl 24) or
                 ((hash[offset + 1].toInt() and 0xFF) shl 16) or
                 ((hash[offset + 2].toInt() and 0xFF) shl 8) or
                 (hash[offset + 3].toInt() and 0xFF)
-            val otp = binary % 1_000_000
-            String.format(Locale.US, "%06d", otp) to remaining
+            var mod = 1
+            repeat(p.digits) { mod *= 10 }
+            val otp = binary % mod
+            String.format(Locale.US, "%0${p.digits}d", otp) to remaining
         } catch (_: Exception) {
             null
         }
@@ -518,41 +570,29 @@ class MainActivity : AppCompatActivity() {
     private var signupBlockedSlot = -1
     private var awaitingExternalSignupSlot = -1
 
+    // ----- v9: background engine, bridge & core-script state -----
+    private val slotBridges = mutableMapOf<Int, MuseHardcoreBridge>()
+    private val slotNonces = mutableMapOf<Int, String>()
+    private val slotCoreScripts = mutableMapOf<Int, String>()
+    private val slotScriptHandlers = mutableMapOf<Int, MutableList<ScriptHandler>>()
+    @Volatile private var activityVisible = false
+
     // ----- activity result launchers -----
-    // Large File / PDF Picker (Supports 20MB-1GB+ files via streaming content:// URIs)
     private val fileChooserLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             val callback = filePathCallback
             filePathCallback = null
             if (callback == null) return@registerForActivityResult
-
-            if (result.resultCode != Activity.RESULT_OK || result.data == null) {
-                callback.onReceiveValue(null)
-                return@registerForActivityResult
-            }
-
-            val data = result.data!!
-            val uris = mutableListOf<Uri>()
-            val clipData = data.clipData
-            if (clipData != null) {
-                for (i in 0 until clipData.itemCount) {
-                    clipData.getItemAt(i)?.uri?.let { uri ->
-                        grantUriReadAccess(uri)
-                        uris.add(uri)
-                    }
-                }
-            } else {
-                data.data?.let { uri ->
-                    grantUriReadAccess(uri)
-                    uris.add(uri)
-                }
-            }
-
+            val data = result.data
+            val uris = if (result.resultCode == RESULT_OK && data != null) MuseWebHardening.extractUris(data) else emptyList()
             callback.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
         }
 
-    private val notifPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* Granted or denied */ }
+    private val notifPermLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (!granted) toast("Notifications are off — background alerts will not appear", true)
+            promptBatteryExemptionOnce()
+        }
 
     private val webPermLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -899,18 +939,13 @@ class MainActivity : AppCompatActivity() {
         }
         updateTabCounter()
 
-        if (isKeepAliveEnabled()) {
-            runCatching { MuseKeepAliveService.start(this) }
-        }
-        requestRuntimePermissionsAndBatteryExemption(forcePrompt = false)
-
-        val notifSlot = intent?.getIntExtra(MuseHardcoreBridge.EXTRA_TARGET_ACCOUNT, -1) ?: -1
         val shortcutSlot = intent?.getIntExtra("open_slot", -1) ?: -1
-        val initialTargetSlot = if (notifSlot > 0) notifSlot else shortcutSlot
-        if (initialTargetSlot > 0 && slotOrder.contains(initialTargetSlot)) activeSlot = initialTargetSlot
+        if (shortcutSlot > 0 && slotOrder.contains(shortcutSlot)) activeSlot = shortcutSlot
         switchAccount(activeSlot, forceNewLoad = false)
         if (savedInstanceState == null) handleIncomingIntent(intent)
         showWelcomeIfNeeded()
+        startBackgroundEngineIfEnabled()
+        mainHandler.postDelayed({ requestRuntimePermissionsOnce() }, 2500)
 
         // ---------- Listeners ----------
         netPillRoot.setOnClickListener { showNetworkControlDialog() }
@@ -1019,7 +1054,7 @@ class MainActivity : AppCompatActivity() {
                     current.goBack()
                     updateNavState()
                 } else {
-                    finish()
+                    if (keepAliveEnabled()) moveTaskToBack(true) else finish()
                 }
             }
         })
@@ -1079,59 +1114,6 @@ class MainActivity : AppCompatActivity() {
         prefs.edit().putBoolean("secure_window", !secureEnabled()).apply()
         applySecureFlag()
         toast(if (secureEnabled()) "Screenshots & recents preview blocked" else "Screenshots allowed")
-    }
-
-    private fun isKeepAliveEnabled(): Boolean = prefs.getBoolean("bg_keep_alive", true)
-
-    private fun toggleKeepAlive() {
-        val next = !isKeepAliveEnabled()
-        prefs.edit().putBoolean("bg_keep_alive", next).apply()
-        if (next) {
-            runCatching { MuseKeepAliveService.start(this) }
-            toast("Background keep-alive ON — WebSockets stay awake")
-        } else {
-            runCatching { MuseKeepAliveService.stop(this) }
-            toast("Background keep-alive OFF")
-        }
-    }
-
-    private fun grantUriReadAccess(uri: Uri) {
-        try {
-            contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
-        } catch (_: Exception) {
-            // Some document providers only support transient read grants
-        }
-    }
-
-    @SuppressLint("BatteryLife")
-    private fun requestRuntimePermissionsAndBatteryExemption(forcePrompt: Boolean = false) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(
-                    this, Manifest.permission.POST_NOTIFICATIONS
-                ) != PackageManager.PERMISSION_GRANTED
-            ) {
-                runCatching { notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
-            }
-        }
-
-        val pm = getSystemService(POWER_SERVICE) as? PowerManager ?: return
-        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-            if (forcePrompt || !prefs.getBoolean("battery_opt_prompted", false)) {
-                prefs.edit().putBoolean("battery_opt_prompted", true).apply()
-                try {
-                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                        data = Uri.parse("package:$packageName")
-                    }
-                    startActivity(intent)
-                } catch (_: Exception) {
-                }
-            }
-        } else if (forcePrompt) {
-            toast("Battery optimization already unrestricted")
-        }
     }
 
     private fun buildLockOverlay(): FrameLayout {
@@ -2458,10 +2440,12 @@ class MainActivity : AppCompatActivity() {
         acts += Act("⇄", "Last account") { switchToLastAccount() }
         acts += Act("◀", "Move left") { moveAccount(slot, -1) }
         acts += Act("▶", "Move right") { moveAccount(slot, 1) }
-        acts += Act("⚡", "Keep-alive service", active = isKeepAliveEnabled()) { toggleKeepAlive() }
-        acts += Act("🔋", "Battery unrestricted") { requestRuntimePermissionsAndBatteryExemption(forcePrompt = true) }
         acts += Act("🛡", "Muse-only lock", active = museOnly()) { toggleMuseOnly() }
         acts += Act("🪪", "Chrome Clean UA", active = genuineIdentity()) { toggleGenuineIdentity() }
+        acts += Act("🔋", "Background engine", active = keepAliveEnabled()) { toggleKeepAlive() }
+        acts += Act("🔔", "Muse alerts", active = nativeNotificationsEnabled()) { toggleNativeNotifications() }
+        acts += Act("↵", "Enter = newline", active = enterNewlineEnabled()) { toggleEnterNewline() }
+        acts += Act("⚡", "Battery unrestricted", active = isIgnoringBatteryOptimizations()) { requestBatteryExemption() }
         acts += Act("🔄", "Reload all") {
             webViews.values.toList().forEach { runCatching { it.reload() } }
             toast("Reloading ${webViews.size} accounts")
@@ -2909,6 +2893,7 @@ class MainActivity : AppCompatActivity() {
             .put("app", "multi-muse")
             .put("v", 3)
             .put("instance", instanceDisplayName)
+            .put("exportedAt", System.currentTimeMillis())
             .put("tabs", arr)
             .toString(2)
     }
@@ -3091,6 +3076,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun discardWebView(slot: Int) {
         slotLoading.remove(slot)
+        slotBridges.remove(slot)?.shutdown()
+        slotScriptHandlers.remove(slot)?.forEach { runCatching { it.remove() } }
+        slotCoreScripts.remove(slot)
         webViews.remove(slot)?.let { wv ->
             container.removeView(wv)
             runCatching {
@@ -3156,37 +3144,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private inner class BlobBridge(private val slot: Int) {
-        @JavascriptInterface
-        fun saveBase64File(token: String, base64Data: String, mimeType: String, fileName: String) {
-            if (!consumeBlobToken(token)) return
-            if (base64Data.length > 140_000_000) {
-                mainHandler.post { toast("File too large to save from the page") }
-                return
-            }
-            mainHandler.post { saveDataBytesToDownloads(base64Data, mimeType, fileName) }
-        }
-
-        @JavascriptInterface
-        fun fail(token: String, reason: String) {
-            if (!consumeBlobToken(token)) return
-            mainHandler.post { toast("Download failed: " + reason.take(60)) }
-        }
-
-        @JavascriptInterface
-        fun onSignupBlocked() {
-            mainHandler.post {
-                if (isFinishing || isDestroyed) return@post
-                if (signupBlockedSlot == slot) return@post
-                signupBlockedSlot = slot
-                if (slot == activeSlot) {
-                    refreshStatusStrip()
-                    showMetaSignupAssistant()
-                }
-            }
-        }
-    }
-
     private fun saveDataBytesToDownloads(base64Payload: String, mimeType: String, rawFileName: String) {
         try {
             val pureB64 = base64Payload.substringAfter(",")
@@ -3246,30 +3203,19 @@ class MainActivity : AppCompatActivity() {
         }
         if (url.startsWith("blob:")) {
             val wv = webViews[slot]
-            if (wv != null) {
-                val safeUrl = JSONObject.quote(url)
-                val safeMime = JSONObject.quote(mime ?: "application/octet-stream")
-                val safeName = JSONObject.quote(URLUtil.guessFileName(url, disposition, mime))
-                val token = JSONObject.quote(newBlobToken())
-                val js = """
-                    (function() {
-                        var B = window.MuseBlobBridge;
-                        if (!B) return;
-                        fetch($safeUrl).then(function(r) { return r.blob(); }).then(function(b) {
-                            if (b.size > 100 * 1024 * 1024) { B.fail($token, 'file larger than 100 MB'); return; }
-                            var reader = new FileReader();
-                            reader.onloadend = function() {
-                                B.saveBase64File($token, String(reader.result), b.type || $safeMime, $safeName);
-                            };
-                            reader.onerror = function() { B.fail($token, 'could not read file'); };
-                            reader.readAsDataURL(b);
-                        }).catch(function(e) { B.fail($token, String(e)); });
-                    })();
-                """.trimIndent()
-                wv.evaluateJavascript(js, null)
-                toast("Preparing blob download...")
-            } else {
+            if (wv == null) {
                 toast("Blob download unavailable")
+                return
+            }
+            val safeUrl = JSONObject.quote(url)
+            val safeName = JSONObject.quote(MuseWebHardening.resolveFileName(url, disposition, mime))
+            val js = "(function(){ if (typeof window.__museHandleDownloadHref === 'function') { window.__museHandleDownloadHref($safeUrl, $safeName); return 'ok'; } return 'missing'; })();"
+            wv.evaluateJavascript(js) { result ->
+                if (result != null && result.contains("missing")) {
+                    toast("Blob downloads only work on muse.ai pages", true)
+                } else {
+                    toast("Preparing download...")
+                }
             }
             return
         }
@@ -3277,17 +3223,27 @@ class MainActivity : AppCompatActivity() {
             toast("This download type is not supported")
             return
         }
+        val bridge = slotBridges[slot]
+        if (bridge != null) {
+            bridge.downloadUrl(url, userAgent.orEmpty(), disposition.orEmpty(), mime.orEmpty()) {
+                startDownloadManager(slot, url, userAgent, disposition, mime)
+            }
+            return
+        }
+        startDownloadManager(slot, url, userAgent, disposition, mime)
+    }
+
+    /** Fallback path (and legacy path): Android DownloadManager with the account's own cookies. */
+    private fun startDownloadManager(slot: Int, url: String, userAgent: String?, disposition: String?, mime: String?) {
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
             !hasPerm(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         ) {
-            pendingDownload = { startDownload(slot, url, userAgent, disposition, mime) }
+            pendingDownload = { startDownloadManager(slot, url, userAgent, disposition, mime) }
             storagePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             return
         }
         try {
-            val guessed = URLUtil.guessFileName(url, disposition, mime)
-                .replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                .ifBlank { "download_${System.currentTimeMillis()}" }
+            val guessed = MuseWebHardening.resolveFileName(url, disposition, mime)
             val request = DownloadManager.Request(Uri.parse(url)).apply {
                 if (!mime.isNullOrBlank()) setMimeType(mime)
                 if (!userAgent.isNullOrBlank()) addRequestHeader("User-Agent", userAgent)
@@ -3357,6 +3313,8 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     private fun buildWebView(slot: Int): WebView? {
         val slotUa = getSlotUserAgent(slot)
+        val nonce = UUID.randomUUID().toString()
+        slotNonces[slot] = nonce
         val wv = try {
             WebView(this)
         } catch (_: Exception) {
@@ -3379,7 +3337,7 @@ class MainActivity : AppCompatActivity() {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 databaseEnabled = true
-                allowFileAccess = true
+                allowFileAccess = false
                 allowContentAccess = true
                 javaScriptCanOpenWindowsAutomatically = true
                 setSupportMultipleWindows(true)
@@ -3440,24 +3398,90 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 3. Unified document-start runtime: Sec-CH-UA / Canvas hash / Meta block monitor +
-        //    Hardcore v2.0 (Page Visibility spoofer, Notification bridge, Blob registry, Enter -> Newline)
-        val slotSeed = (getSlotProfileName(slot).hashCode() and 0x7FFFFFFF) % 251 + 1
-        val unifiedStartJs = MuseJsPayloads.buildUnifiedDocumentStartScript(
-            accountIndex = slot,
-            accountLabel = getSlotName(slot),
-            slotSeed = slotSeed,
-            isDesktop = isSlotDesktop(slot),
-            platform = if (isSlotDesktop(slot)) "Windows" else "Android",
-            model = if (isSlotDesktop(slot)) "" else Build.MODEL,
-            platformVer = if (isSlotDesktop(slot)) "10.0.0" else Build.VERSION.RELEASE,
-            chromeMajor = chromeMajor,
-            chromeFull = chromeFull
-        )
-
+        // 3. Spoof navigator.userAgentData, per-account Canvas hash, and watch for Meta sign-up block modal
         runCatching {
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                WebViewCompat.addDocumentStartJavaScript(wv, unifiedStartJs, setOf("*"))
+                val slotSeed = (getSlotProfileName(slot).hashCode() and 0x7FFFFFFF) % 251 + 1
+                val isMobileJs = if (isSlotDesktop(slot)) "false" else "true"
+                val platformJs = JSONObject.quote(if (isSlotDesktop(slot)) "Windows" else "Android")
+                val modelJs = JSONObject.quote(if (isSlotDesktop(slot)) "" else Build.MODEL)
+                val platformVerJs = JSONObject.quote(if (isSlotDesktop(slot)) "10.0.0" else Build.VERSION.RELEASE)
+                val qMajor = JSONObject.quote(chromeMajor)
+                val qFull = JSONObject.quote(chromeFull)
+                val qNonce = JSONObject.quote(nonce)
+
+                val initJs = """
+                    (function() {
+                        try {
+                            Object.defineProperty(navigator, 'webdriver', { get: function() { return false; } });
+                            if (!window.chrome) { window.chrome = { runtime: {} }; }
+
+                            var cleanBrands = [
+                                { brand: 'Chromium', version: $qMajor },
+                                { brand: 'Google Chrome', version: $qMajor },
+                                { brand: 'Not-A.Brand', version: '99' }
+                            ];
+                            var fullBrands = [
+                                { brand: 'Chromium', version: $qFull },
+                                { brand: 'Google Chrome', version: $qFull },
+                                { brand: 'Not-A.Brand', version: '99.0.0.0' }
+                            ];
+                            var fakeUaData = {
+                                brands: cleanBrands,
+                                mobile: $isMobileJs,
+                                platform: $platformJs,
+                                getHighEntropyValues: function(hints) {
+                                    return Promise.resolve({
+                                        brands: cleanBrands,
+                                        fullVersionList: fullBrands,
+                                        mobile: $isMobileJs,
+                                        model: $modelJs,
+                                        platform: $platformJs,
+                                        platformVersion: $platformVerJs,
+                                        uaFullVersion: $qFull
+                                    });
+                                },
+                                toJSON: function() {
+                                    return { brands: cleanBrands, mobile: $isMobileJs, platform: $platformJs };
+                                }
+                            };
+                            Object.defineProperty(navigator, 'userAgentData', { get: function() { return fakeUaData; } });
+
+                            var seed = $slotSeed;
+                            var origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+                            HTMLCanvasElement.prototype.toDataURL = function() {
+                                try {
+                                    var ctx = this.getContext('2d');
+                                    if (ctx && this.width > 0 && this.height > 0) {
+                                        var img = ctx.getImageData(0, 0, 1, 1);
+                                        img.data[0] = (img.data[0] ^ (seed & 3));
+                                        ctx.putImageData(img, 0, 0);
+                                    }
+                                } catch (e) {}
+                                return origToDataURL.apply(this, arguments);
+                            };
+
+                            var notified = false;
+                            function scanForBlock() {
+                                if (notified) return;
+                                var body = document.body;
+                                if (!body) return;
+                                var t = (body.innerText || '').toLowerCase();
+                                if (t.indexOf("can't create a new account at the moment") !== -1 ||
+                                    t.indexOf("cannot create a new account at the moment") !== -1) {
+                                    notified = true;
+                                    if (window.MuseBridge && window.MuseBridge.onSignupBlocked) {
+                                        window.MuseBridge.onSignupBlocked($qNonce);
+                                    }
+                                }
+                            }
+                            var obs = new MutationObserver(function() { scanForBlock(); });
+                            obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+                            setInterval(scanForBlock, 1500);
+                        } catch (e) {}
+                    })();
+                """.trimIndent()
+                WebViewCompat.addDocumentStartJavaScript(wv, initJs, setOf("*"))
             }
         }
 
@@ -3467,41 +3491,24 @@ class MainActivity : AppCompatActivity() {
             cookies.setAcceptThirdPartyCookies(wv, true)
         }
 
-        val hardcoreBridge = MuseHardcoreBridge(
-            context = this,
-            accountIndex = slot,
-            accountLabelProvider = { getSlotName(slot) },
-            cookieProvider = { url -> cookieManagerFor(slot).getCookie(url) }
-        )
+        MuseWebHardening.applyRendererPolicy(wv)
 
         runCatching {
-            wv.addJavascriptInterface(hardcoreBridge, "MuseBridge")
-            wv.addJavascriptInterface(BlobBridge(slot), "MuseBlobBridge")
+            val bridge = MuseHardcoreBridge(
+                context = applicationContext,
+                slot = slot,
+                accountLabel = getSlotName(slot),
+                nonce = nonce,
+                callbacks = buildBridgeCallbacks(slot)
+            )
+            slotBridges.remove(slot)?.shutdown()
+            slotBridges[slot] = bridge
+            wv.addJavascriptInterface(bridge, "MuseBridge")
         }
+        installCoreScripts(wv, slot)
 
         wv.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-            if (url.startsWith("blob:") || url.startsWith("data:")) {
-                val escapedUrl = JSONObject.quote(url)
-                val escapedDisp = JSONObject.quote(contentDisposition ?: "")
-                wv.evaluateJavascript(
-                    "window.__museHandleDownloadHref ? window.__museHandleDownloadHref($escapedUrl, $escapedDisp) : false;"
-                ) { res ->
-                    if (res != "true") {
-                        startDownload(slot, url, userAgent, contentDisposition, mimeType)
-                    }
-                }
-            } else if (url.startsWith("http://") || url.startsWith("https://")) {
-                val cookies = cookieManagerFor(slot).getCookie(url) ?: ""
-                hardcoreBridge.downloadUrlNatively(
-                    url = url,
-                    userAgent = userAgent,
-                    contentDisposition = contentDisposition ?: "",
-                    mimeType = mimeType ?: "",
-                    cookies = cookies
-                )
-            } else {
-                startDownload(slot, url, userAgent, contentDisposition, mimeType)
-            }
+            startDownload(slot, url, userAgent, contentDisposition, mimeType)
         }
 
         wv.setFindListener { activeMatchOrdinal, numberOfMatches, isDoneCounting ->
@@ -3531,12 +3538,8 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 slotLoading[slot] = true
-                runCatching {
-                    view?.evaluateJavascript(
-                        MuseJsPayloads.buildCoreHardcoreScript(slot, getSlotName(slot)),
-                        null
-                    )
-                }
+                slotBridges[slot]?.onMainFrameUrl(url)
+                injectCoreScriptFallback(slot, view, url)
                 if (slot == activeSlot) {
                     signupBlockedSlot = -1
                     updateHeaderInfo(slot, "Loading...")
@@ -3545,14 +3548,14 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                slotBridges[slot]?.onMainFrameUrl(url)
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 slotLoading[slot] = false
-                runCatching {
-                    view?.evaluateJavascript(
-                        MuseJsPayloads.buildCoreHardcoreScript(slot, getSlotName(slot)),
-                        null
-                    )
-                }
+                slotBridges[slot]?.onMainFrameUrl(url)
+                injectCoreScriptFallback(slot, view, url)
                 runCatching { cookieManagerFor(slot).flush() }
                 runCatching { recordHistory(slot, url, view?.title) }
                 runCatching { maybeOfferLoginFill(slot, url) }
@@ -3660,36 +3663,8 @@ class MainActivity : AppCompatActivity() {
                 callback: ValueCallback<Array<Uri>>?,
                 fileChooserParams: WebChromeClient.FileChooserParams?
             ): Boolean {
-                this@MainActivity.filePathCallback?.onReceiveValue(null)
-                this@MainActivity.filePathCallback = callback
-
-                val allowMultiple = fileChooserParams?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
-                val acceptTypes = fileChooserParams?.acceptTypes
-                    ?.map { it.trim() }
-                    ?.filter { it.isNotBlank() }
-                    ?.toTypedArray()
-                    ?: arrayOf("*/*")
-
-                val pickerIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "*/*"
-                    if (acceptTypes.isNotEmpty() && acceptTypes[0] != "*/*") {
-                        putExtra(Intent.EXTRA_MIME_TYPES, acceptTypes)
-                    }
-                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
-                    putExtra(Intent.EXTRA_LOCAL_ONLY, false)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-                }
-
-                return try {
-                    fileChooserLauncher.launch(Intent.createChooser(pickerIntent, "Select File or PDF"))
-                    true
-                } catch (_: Exception) {
-                    this@MainActivity.filePathCallback?.onReceiveValue(null)
-                    this@MainActivity.filePathCallback = null
-                    false
-                }
+                if (callback == null) return false
+                return launchLargeFileChooser(callback, fileChooserParams)
             }
 
             override fun onShowCustomView(view: View?, callback: WebChromeClient.CustomViewCallback?) {
@@ -3749,9 +3724,7 @@ class MainActivity : AppCompatActivity() {
         webViews.forEach { (id, wv) ->
             if (id != slot) {
                 wv.visibility = View.GONE
-                if (!isKeepAliveEnabled()) {
-                    wv.onPause()
-                }
+                if (!keepAliveEnabled()) wv.onPause()
             }
         }
 
@@ -4099,9 +4072,11 @@ class MainActivity : AppCompatActivity() {
             items += PaletteItem("🕘", t.ifBlank { hostOf(u) ?: u }, u) { webViews[slot]?.loadUrl(u) }
         }
         items += PaletteItem("🧭", "Meta Sign-Up Assistant", "Fix account creation blocks & Brave/Via handoff") { showMetaSignupAssistant() }
-        items += PaletteItem("⚡", "Toggle keep-alive service", if (isKeepAliveEnabled()) "Active (prevents Muse warming up)" else "Disabled") { toggleKeepAlive() }
-        items += PaletteItem("🔋", "Battery unrestricted mode", "Prevent Android/MIUI from killing background sessions") { requestRuntimePermissionsAndBatteryExemption(forcePrompt = true) }
         items += PaletteItem("🩺", "Health Center", "Diagnostics, crash log, repair") { showHealthCenter() }
+        items += PaletteItem("🔋", "Background engine", if (keepAliveEnabled()) "Currently ON — keeps Muse alive" else "Currently OFF") { toggleKeepAlive() }
+        items += PaletteItem("🔔", "Muse alerts", if (nativeNotificationsEnabled()) "Currently ON" else "Currently OFF") { toggleNativeNotifications() }
+        items += PaletteItem("↵", "Enter = newline", if (enterNewlineEnabled()) "Currently ON — Send button submits" else "Currently OFF") { toggleEnterNewline() }
+        items += PaletteItem("⚡", "Battery unrestricted", "Stop Android from freezing Muse in background") { requestBatteryExemption() }
         items += PaletteItem("🌐", "Network & VPN", "Proxy, system VPN, live IP collision check") { showNetworkControlDialog() }
         items += PaletteItem("🔎", "Find in page", "Search text on this page") { openFindBar() }
         items += PaletteItem("↻", "Reload", "Reload current account") { webViews[slot]?.reload() }
@@ -4180,12 +4155,11 @@ class MainActivity : AppCompatActivity() {
             VaultCrypto.isEncrypted(enc) && VaultCrypto.decrypt(enc) == "health-check"
         }.getOrDefault(false)
         sb.append("Vault encryption: ${if (keyOk) "OK" else "FAILED"}\n")
-        val pm = getSystemService(POWER_SERVICE) as? PowerManager
-        val batteryUnrestricted = pm?.isIgnoringBatteryOptimizations(packageName) == true
-        sb.append("Keep-alive service: ${if (isKeepAliveEnabled()) "ON" else "OFF"} • Battery unrestricted: ${if (batteryUnrestricted) "YES" else "NO"}\n")
         sb.append("Internet: ${if (isOnline) "online" else "OFFLINE"} • System VPN: ${if (isSystemVpnConnected) "ON" else "off"}\n")
         sb.append("Accounts: ${slotOrder.size} total • ${webViews.size} warm • Sessions: ${slotOrder.count { hasSession(it) }}/${slotOrder.size}\n")
         sb.append("UA: ${getSlotUserAgent(activeSlot).take(120)}\n")
+        sb.append("Background engine: ${if (!keepAliveEnabled()) "off" else if (MuseKeepAliveService.isRunning) "ON (service running)" else "ON (service NOT running)"} • Battery: ${if (isIgnoringBatteryOptimizations()) "unrestricted" else "optimized (may freeze)"}\n")
+        sb.append("Notifications: ${if (NotificationManagerCompat.from(this).areNotificationsEnabled()) "allowed" else "BLOCKED"} • Muse alerts: ${if (nativeNotificationsEnabled()) "on" else "off"} • Enter=newline: ${if (enterNewlineEnabled()) "on" else "off"}\n")
 
         val crashes = CrashGuard.crashes(prefs)
         sb.append("\nFatal crashes logged: ${crashes.size}\n")
@@ -4278,7 +4252,6 @@ class MainActivity : AppCompatActivity() {
         "google.com", "gstatic.com", "googleusercontent.com", "apple.com",
         "stripe.com", "paypal.com", "recaptcha.net"
     )
-    private val blobTokens = ConcurrentHashMap<String, Long>()
 
     private fun hostMatches(host: String, root: String): Boolean = host == root || host.endsWith(".$root")
 
@@ -4551,8 +4524,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showWelcomeIfNeeded() {
-        if (prefs.getBoolean("welcome_v8", false)) return
-        prefs.edit().putBoolean("welcome_v8", true).apply()
+        if (prefs.getBoolean("welcome_v9", false)) return
+        prefs.edit().putBoolean("welcome_v9", true).apply()
         mainHandler.postDelayed({ if (!isFinishing && !needsUnlock) showWelcomeStep(0) }, 700)
     }
 
@@ -4565,7 +4538,9 @@ class MainActivity : AppCompatActivity() {
             "🧭  Chrome Client-Hints & Brave / Via Bypass" to
                 "v8.1 spoofs Chrome Client Hints (Sec-CH-UA) and watches for Meta's sign-up block modal. If Meta rate-limits your IP, rotate VPN/Airplane mode or create in Brave / Via and sign in here.",
             "🎬  Built for video & safety" to
-                "Fullscreen rotates to landscape and keeps the screen awake. Use ⌘ in the top bar for instant search across accounts, 2FA codes, history and saved pages."
+                "Fullscreen rotates to landscape and keeps the screen awake. Use ⌘ in the top bar for instant search across accounts, 2FA codes, history and saved pages.",
+            "🔋  Background engine, alerts & big files" to
+                "v9 keeps Muse running when you leave the app, alerts you when a task finishes, streams 1 GB+ uploads, saves blob / signed downloads (Bangla file names too) and makes keyboard Enter a new line. Manage all of it from the tools menu."
         )
         val (title, message) = pages[step]
         val last = step == pages.lastIndex
@@ -4579,19 +4554,6 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun newBlobToken(): String {
-        val token = UUID.randomUUID().toString()
-        val now = SystemClock.elapsedRealtime()
-        blobTokens.entries.removeIf { now - it.value > 120_000L }
-        blobTokens[token] = now
-        return token
-    }
-
-    private fun consumeBlobToken(token: String): Boolean {
-        val issued = blobTokens.remove(token) ?: return false
-        return SystemClock.elapsedRealtime() - issued <= 120_000L
-    }
-
     private fun genuineIdentity(): Boolean = prefs.getBoolean("genuine_identity", true)
 
     private fun toggleGenuineIdentity() {
@@ -4602,6 +4564,216 @@ class MainActivity : AppCompatActivity() {
             if (genuineIdentity()) "Chrome-Clean UA & Sec-CH-UA ON"
             else "Per-account identity variety ON"
         )
+    }
+
+    // ==================== V9: BACKGROUND ENGINE, ALERTS, LARGE UPLOADS & ZERO-FAIL DOWNLOADS ====================
+
+    private fun keepAliveEnabled(): Boolean = prefs.getBoolean("keep_alive", true)
+    private fun enterNewlineEnabled(): Boolean = prefs.getBoolean("enter_newline", true)
+    private fun nativeNotificationsEnabled(): Boolean = prefs.getBoolean("native_notifications", true)
+
+    private val docStartSupported: Boolean by lazy {
+        runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) }.getOrDefault(false)
+    }
+
+    /** Starts the foreground keep-alive service (only legal while the app is visible, which is where we call it). */
+    private fun startBackgroundEngineIfEnabled() {
+        if (!keepAliveEnabled() || safeMode) return
+        if (MuseKeepAliveService.isRunning) return
+        if (!MuseKeepAliveService.start(this)) {
+            CrashGuard.softLog(prefs, "keepalive-start", IllegalStateException("foreground service start refused"))
+        }
+    }
+
+    private fun toggleKeepAlive() {
+        val next = !keepAliveEnabled()
+        prefs.edit().putBoolean("keep_alive", next).apply()
+        if (next) {
+            startBackgroundEngineIfEnabled()
+            toast("Background engine ON — Muse keeps running when you leave the app")
+            promptBatteryExemptionOnce()
+        } else {
+            MuseKeepAliveService.stop(this)
+            toast("Background engine OFF")
+            // Re-apply the normal pause behaviour to the hidden WebViews.
+            webViews.forEach { (id, wv) -> if (id != activeSlot) runCatching { wv.onPause() } }
+        }
+        applyCoreConfigLive()
+    }
+
+    private fun toggleEnterNewline() {
+        val next = !enterNewlineEnabled()
+        prefs.edit().putBoolean("enter_newline", next).apply()
+        applyCoreConfigLive()
+        toast(if (next) "Keyboard Enter = new line (use the Send button to submit)" else "Keyboard Enter sends again")
+    }
+
+    private fun toggleNativeNotifications() {
+        val next = !nativeNotificationsEnabled()
+        prefs.edit().putBoolean("native_notifications", next).apply()
+        applyCoreConfigLive()
+        toast(if (next) "Muse alerts ON — notifies when a task finishes in background" else "Muse alerts OFF")
+    }
+
+    private fun requestRuntimePermissionsOnce() {
+        if (isFinishing || isDestroyed || needsUnlock) return
+        val needsNotif = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !hasPerm(Manifest.permission.POST_NOTIFICATIONS)
+        if (needsNotif && !prefs.getBoolean("notif_perm_asked", false)) {
+            prefs.edit().putBoolean("notif_perm_asked", true).apply()
+            try {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            } catch (_: Exception) {
+            }
+        }
+        promptBatteryExemptionOnce()
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean = runCatching {
+        (getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(packageName)
+    }.getOrDefault(false)
+
+    /** Asked once (the old bundle re-asked on every launch). Always reachable later from the tools menu. */
+    private fun promptBatteryExemptionOnce() {
+        if (!keepAliveEnabled() || isIgnoringBatteryOptimizations()) return
+        if (prefs.getBoolean("battery_prompted", false)) return
+        if (isFinishing || isDestroyed || needsUnlock) return
+        prefs.edit().putBoolean("battery_prompted", true).apply()
+        confirmCard(
+            "Keep $instanceDisplayName running in background?",
+            "Set battery to \"Unrestricted\" so Android (and MIUI / HyperOS / One UI) does not freeze Muse when you leave the app. You can change this later from ⚙️ More… → Battery.",
+            "Allow"
+        ) { requestBatteryExemption() }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun requestBatteryExemption() {
+        if (isIgnoringBatteryOptimizations()) {
+            toast("Battery is already unrestricted")
+            return
+        }
+        try {
+            startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+            )
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) {
+                toast("Open Settings → Apps → $instanceDisplayName → Battery → Unrestricted", true)
+            }
+        }
+    }
+
+    /** Streaming picker: works for 20 MB – 1 GB+ files and for accept=".pdf"-style extension lists. */
+    private fun launchLargeFileChooser(
+        callback: ValueCallback<Array<Uri>>,
+        params: WebChromeClient.FileChooserParams?
+    ): Boolean {
+        filePathCallback?.onReceiveValue(null)
+        filePathCallback = callback
+        try {
+            fileChooserLauncher.launch(MuseWebHardening.buildOpenDocumentIntent(params))
+        } catch (_: Exception) {
+            filePathCallback?.onReceiveValue(null)
+            filePathCallback = null
+        }
+        return true
+    }
+
+    private fun coreConfig(): MuseJsPayloads.Config = MuseJsPayloads.Config(
+        keepAliveSpoof = keepAliveEnabled(),
+        enterNewline = enterNewlineEnabled(),
+        notifications = nativeNotificationsEnabled()
+    )
+
+    /** (Re)registers the document-start core script for a slot so future navigations use the current settings. */
+    private fun installCoreScripts(wv: WebView, slot: Int) {
+        slotScriptHandlers.remove(slot)?.forEach { runCatching { it.remove() } }
+        val nonce = slotNonces[slot] ?: return
+        val script = MuseJsPayloads.buildCoreScript(slot, getSlotName(slot), nonce, coreConfig())
+        slotCoreScripts[slot] = script
+        if (!docStartSupported) return
+        try {
+            val handler = WebViewCompat.addDocumentStartJavaScript(
+                wv,
+                script,
+                MuseWebHardening.coreScriptOrigins(museHosts)
+            )
+            slotScriptHandlers.getOrPut(slot) { mutableListOf() }.add(handler)
+        } catch (t: Throwable) {
+            CrashGuard.softLog(prefs, "core-script", t)
+        }
+    }
+
+    /** Flips the live flags in already-loaded pages and refreshes the document-start script for new pages. */
+    private fun applyCoreConfigLive() {
+        val keep = keepAliveEnabled()
+        val enter = enterNewlineEnabled()
+        val alerts = nativeNotificationsEnabled()
+        for ((slot, wv) in webViews.toMap()) {
+            runCatching {
+                wv.evaluateJavascript(
+                    "(function(){var c=window.__MUSE_CFG;if(c){c.spoof=$keep;c.enterNewline=$enter;c.notifications=$alerts;}})();",
+                    null
+                )
+                installCoreScripts(wv, slot)
+            }
+        }
+    }
+
+    /** Runs the core script directly when the WebView has no DOCUMENT_START_SCRIPT support (guarded against double-run in JS). */
+    private fun injectCoreScriptFallback(slot: Int, view: WebView?, url: String?) {
+        if (docStartSupported || view == null) return
+        if (!isMuseHost(hostOf(url))) return
+        val script = slotCoreScripts[slot] ?: return
+        runCatching { view.evaluateJavascript(script, null) }
+    }
+
+    private fun buildBridgeCallbacks(slot: Int): MuseHardcoreBridge.Callbacks = object : MuseHardcoreBridge.Callbacks {
+        override fun isTrustedHost(host: String?): Boolean = isMuseHost(host)
+
+        override fun cookiesFor(url: String): String {
+            fun read(): String = runCatching { cookieManagerFor(slot).getCookie(url).orEmpty() }.getOrDefault("")
+            if (Looper.myLooper() == Looper.getMainLooper()) return read()
+            val box = arrayOfNulls<String>(1)
+            val latch = java.util.concurrent.CountDownLatch(1)
+            mainHandler.post {
+                box[0] = read()
+                latch.countDown()
+            }
+            runCatching { latch.await(2, java.util.concurrent.TimeUnit.SECONDS) }
+            return box[0].orEmpty()
+        }
+
+        override fun isUserLookingAtSlot(slot: Int): Boolean = activityVisible && slot == activeSlot && !needsUnlock
+
+        override fun notificationsEnabled(): Boolean = nativeNotificationsEnabled()
+
+        override fun hasLegacyStoragePermission(): Boolean =
+            Build.VERSION.SDK_INT > Build.VERSION_CODES.P || hasPerm(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+
+        override fun requestLegacyStoragePermission() {
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                runCatching { storagePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE) }
+            }
+        }
+
+        override fun onSignupBlocked(slot: Int) {
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (signupBlockedSlot == slot) return@post
+                signupBlockedSlot = slot
+                if (slot == activeSlot) {
+                    refreshStatusStrip()
+                    showMetaSignupAssistant()
+                }
+            }
+        }
     }
 
     // ==================== ACTIVITY CALLBACKS ====================
@@ -4621,11 +4793,9 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val notifSlot = intent.getIntExtra(MuseHardcoreBridge.EXTRA_TARGET_ACCOUNT, -1)
         val shortcutSlot = intent.getIntExtra("open_slot", -1)
-        val targetSlot = if (notifSlot > 0) notifSlot else shortcutSlot
-        if (targetSlot > 0 && slotOrder.contains(targetSlot)) {
-            switchAccount(targetSlot, forceNewLoad = false)
+        if (shortcutSlot > 0 && slotOrder.contains(shortcutSlot)) {
+            switchAccount(shortcutSlot, forceNewLoad = false)
         }
         handleIncomingIntent(intent)
     }
@@ -4641,6 +4811,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        activityVisible = true
         if (lockEnabled() && !needsUnlock && !unlockInFlight && backgroundAt > 0 &&
             SystemClock.elapsedRealtime() - backgroundAt > lockTimeoutMs
         ) {
@@ -4651,11 +4822,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
+        activityVisible = false
         backgroundAt = SystemClock.elapsedRealtime()
     }
 
     override fun onResume() {
         super.onResume()
+        activityVisible = true
+        startBackgroundEngineIfEnabled()
         val vpnNow = checkSystemVpnNow()
         if (vpnNow != isSystemVpnConnected) {
             isSystemVpnConnected = vpnNow
@@ -4678,15 +4852,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        // CRITICAL: Keep WebView timers active when Keep-Alive is ON so Muse WebSockets & generation never stall
-        if (!isKeepAliveEnabled()) {
-            webViews[activeSlot]?.onPause()
-        }
+        if (!keepAliveEnabled()) webViews[activeSlot]?.onPause()
         webViews.keys.forEach { runCatching { cookieManagerFor(it).flush() } }
         super.onPause()
     }
 
     override fun onDestroy() {
+        if (isFinishing) MuseKeepAliveService.stop(this)
+        slotBridges.values.toList().forEach { runCatching { it.shutdown() } }
+        slotBridges.clear()
         runCatching {
             vpnNetworkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) }
         }
