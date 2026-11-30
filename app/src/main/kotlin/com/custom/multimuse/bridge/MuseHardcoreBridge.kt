@@ -1,4 +1,4 @@
-package com.muse.multi.bridge
+package com.custom.multimuse.bridge
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -18,7 +18,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
-import com.muse.multi.MainActivity
+import com.custom.multimuse.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -34,7 +34,8 @@ import java.util.concurrent.TimeUnit
 class MuseHardcoreBridge(
     private val context: Context,
     private val accountIndex: Int,
-    private val accountLabel: String
+    private val accountLabelProvider: () -> String,
+    private val cookieProvider: (String) -> String?
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -67,57 +68,97 @@ class MuseHardcoreBridge(
         ensureChannels()
     }
 
+    private fun currentLabel(): String = accountLabelProvider().ifBlank { "Account $accountIndex" }
+
     private fun ensureChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = context.getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(
-                NotificationChannel(ALERT_CHANNEL_ID, "Muse Task Alerts", NotificationManager.IMPORTANCE_HIGH).apply {
-                    enableVibration(true)
-                }
-            )
-            nm.createNotificationChannel(
-                NotificationChannel(DOWNLOAD_CHANNEL_ID, "Muse Downloads", NotificationManager.IMPORTANCE_DEFAULT)
-            )
+            val alertChannel = NotificationChannel(
+                ALERT_CHANNEL_ID,
+                "Muse Task & Reply Alerts",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Notifies when Muse completes a generation or task in background"
+                enableVibration(true)
+            }
+            val dlChannel = NotificationChannel(
+                DOWNLOAD_CHANNEL_ID,
+                "Muse File Downloads",
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = "Download progress and completion status"
+            }
+            nm.createNotificationChannel(alertChannel)
+            nm.createNotificationChannel(dlChannel)
         }
     }
 
     private fun showToast(msg: String) {
-        mainHandler.post { Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+        mainHandler.post {
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        }
     }
 
+    // =========================================================================
+    // 1. NATIVE PUSH NOTIFICATION WHEN BACKGROUND TASK FINISHES
+    // =========================================================================
     @JavascriptInterface
-    fun showWebNotification(title: String, body: String, tag: String, accIndex: Int, accName: String) {
+    fun showWebNotification(
+        title: String,
+        body: String,
+        tag: String,
+        accIndex: Int,
+        accName: String
+    ) {
+        val resolvedSlot = if (accIndex > 0) accIndex else accountIndex
+        val resolvedName = accName.ifBlank { currentLabel() }
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(EXTRA_TARGET_ACCOUNT, accIndex)
+            putExtra(EXTRA_TARGET_ACCOUNT, resolvedSlot)
+            putExtra("open_slot", resolvedSlot)
         }
         val pendingIntent = PendingIntent.getActivity(
             context,
-            accIndex * 100 + (tag.hashCode() and 0x7F),
+            resolvedSlot * 100 + (tag.hashCode() and 0x7F),
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val displayTitle = if (title.contains(accName, true)) title else "[$accName] $title"
+        val displayTitle = if (title.contains(resolvedName, ignoreCase = true)) {
+            title
+        } else {
+            "[$resolvedName] $title"
+        }
+
         val notification = NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle(displayTitle)
-            .setContentText(body.ifBlank { "Task finished in $accName" })
+            .setContentText(body.ifBlank { "Task completed in $resolvedName" })
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
             .build()
 
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify((accIndex * 10000) + (tag.hashCode() and 0x0FFF), notification)
+        nm.notify((resolvedSlot * 10000) + (tag.hashCode() and 0x0FFF), notification)
     }
 
+    // =========================================================================
+    // 2. CHUNKED STREAMING BLOB DOWNLOADER (HANDLES 100MB+ FILES WITHOUT OOM)
+    // =========================================================================
     @JavascriptInterface
-    fun startChunkedDownload(downloadId: String, fileName: String, mimeType: String, totalBytes: Long) {
+    fun startChunkedDownload(
+        downloadId: String,
+        fileName: String,
+        mimeType: String,
+        totalBytes: Long
+    ) {
         try {
             showToast("Downloading $fileName...")
-            activeDownloads[downloadId] = createOutputTarget(fileName, mimeType)
+            val session = createOutputTarget(fileName, mimeType)
+            activeDownloads[downloadId] = session
         } catch (e: Exception) {
             showToast("Download init failed: ${e.message}")
         }
@@ -130,7 +171,7 @@ class MuseHardcoreBridge(
             val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
             session.outputStream.write(bytes)
         } catch (e: Exception) {
-            cancelChunkedDownload(downloadId, e.message ?: "Write error")
+            cancelChunkedDownload(downloadId, e.message ?: "Chunk write error")
         }
     }
 
@@ -142,9 +183,9 @@ class MuseHardcoreBridge(
             session.outputStream.close()
             finalizeOutputTarget(session)
             showToast("Saved to Downloads/Muse: ${session.fileName}")
-            postDownloadNotification(session.fileName, session.mediaUri)
+            postDownloadCompleteNotification(session.fileName, session.mediaUri)
         } catch (e: Exception) {
-            showToast("Save error: ${e.message}")
+            showToast("Finalize failed: ${e.message}")
         }
     }
 
@@ -167,53 +208,75 @@ class MuseHardcoreBridge(
         showToast(msg)
     }
 
+    // =========================================================================
+    // 3. NATIVE OKHTTP DOWNLOADER FOR SIGNED HTTP/HTTPS URLS (EPUB, PDF, ZIP)
+    // =========================================================================
     @JavascriptInterface
-    fun downloadUrlNatively(url: String, userAgent: String, contentDisposition: String, mimeType: String, cookies: String) {
+    fun downloadUrlNatively(
+        url: String,
+        userAgent: String,
+        contentDisposition: String,
+        mimeType: String,
+        cookies: String
+    ) {
         ioScope.launch {
-            val guessedName = URLUtil.guessFileName(url, contentDisposition.takeIf { it.isNotBlank() }, mimeType.takeIf { it.isNotBlank() })
+            val guessedName = URLUtil.guessFileName(
+                url,
+                contentDisposition.takeIf { it.isNotBlank() },
+                mimeType.takeIf { it.isNotBlank() }
+            )
             showToast("Downloading $guessedName...")
+
             var session: ActiveDownload? = null
             try {
-                val req = Request.Builder()
+                val reqBuilder = Request.Builder()
                     .url(url)
                     .header("User-Agent", userAgent.ifBlank {
-                        "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                        "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.39 Mobile Safari/537.36"
                     })
                     .header("Referer", "https://muse.ai/")
-                    .apply { if (cookies.isNotBlank()) header("Cookie", cookies) }
-                    .build()
 
-                okHttpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
-                    val body = resp.body ?: throw IllegalStateException("Empty body")
-                    val serverDisp = resp.header("Content-Disposition") ?: contentDisposition
-                    val serverMime = resp.header("Content-Type") ?: mimeType.ifBlank { "application/octet-stream" }
+                val resolvedCookies = cookies.ifBlank { cookieProvider(url).orEmpty() }
+                if (resolvedCookies.isNotBlank()) {
+                    reqBuilder.header("Cookie", resolvedCookies)
+                }
+
+                okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IllegalStateException("HTTP ${response.code}")
+                    }
+                    val body = response.body ?: throw IllegalStateException("Empty response body")
+                    val serverDisp = response.header("Content-Disposition") ?: contentDisposition
+                    val serverMime = response.header("Content-Type") ?: mimeType.ifBlank { "application/octet-stream" }
                     val finalName = URLUtil.guessFileName(url, serverDisp, serverMime)
 
                     session = createOutputTarget(finalName, serverMime)
                     body.byteStream().use { input ->
-                        val buf = ByteArray(64 * 1024)
+                        val buffer = ByteArray(64 * 1024)
                         while (true) {
-                            val r = input.read(buf)
-                            if (r == -1) break
-                            session!!.outputStream.write(buf, 0, r)
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            session!!.outputStream.write(buffer, 0, read)
                         }
                     }
                     session!!.outputStream.flush()
                     session!!.outputStream.close()
                     finalizeOutputTarget(session!!)
+
                     showToast("Saved to Downloads/Muse: $finalName")
-                    postDownloadNotification(finalName, session!!.mediaUri)
+                    postDownloadCompleteNotification(finalName, session!!.mediaUri)
                 }
             } catch (e: Exception) {
-                try { session?.outputStream?.close() } catch (_: Exception) {}
+                session?.let {
+                    try { it.outputStream.close() } catch (_: Exception) {}
+                }
                 showToast("Download failed: ${e.message}")
             }
         }
     }
 
     private fun createOutputTarget(fileName: String, mimeType: String): ActiveDownload {
-        val safeName = fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        val safeName = fileName.replace(Regex("[\\/:*?"<>|]"), "_").ifBlank { "Muse_Export_${System.currentTimeMillis()}" }
         val safeMime = mimeType.substringBefore(';').trim().ifBlank { "application/octet-stream" }
 
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -225,27 +288,41 @@ class MuseHardcoreBridge(
             }
             val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IllegalStateException("MediaStore insert failed")
-            val out = resolver.openOutputStream(uri) ?: throw IllegalStateException("Stream failed")
+                ?: throw IllegalStateException("MediaStore insert returned null")
+            val out = resolver.openOutputStream(uri)
+                ?: throw IllegalStateException("Failed to open MediaStore stream")
             ActiveDownload(safeName, safeMime, out, uri, null)
         } else {
-            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Muse")
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "Muse"
+            )
             if (!dir.exists()) dir.mkdirs()
             val file = File(dir, safeName)
-            ActiveDownload(safeName, safeMime, FileOutputStream(file), null, file)
+            val out = FileOutputStream(file)
+            ActiveDownload(safeName, safeMime, out, null, file)
         }
     }
 
     private fun finalizeOutputTarget(session: ActiveDownload) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && session.mediaUri != null) {
-            val update = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+            val update = ContentValues().apply {
+                put(MediaStore.Downloads.IS_PENDING, 0)
+            }
             context.contentResolver.update(session.mediaUri, update, null, null)
         } else if (session.legacyFile != null) {
-            MediaScannerConnection.scanFile(context, arrayOf(session.legacyFile.absolutePath), arrayOf(session.mimeType), null)
+            MediaScannerConnection.scanFile(
+                context,
+                arrayOf(session.legacyFile.absolutePath),
+                arrayOf(session.mimeType),
+                null
+            )
         }
     }
 
-    private fun postDownloadNotification(fileName: String, fileUri: Uri?) {
+    private fun postDownloadCompleteNotification(fileName: String, fileUri: Uri?) {
+        val label = currentLabel()
         val viewIntent = Intent(Intent.ACTION_VIEW).apply {
             if (fileUri != null) {
                 setDataAndType(fileUri, "*/*")
@@ -253,16 +330,21 @@ class MuseHardcoreBridge(
             }
         }
         val pending = PendingIntent.getActivity(
-            context, fileName.hashCode(), viewIntent,
+            context,
+            fileName.hashCode(),
+            viewIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+
         val notif = NotificationCompat.Builder(context, DOWNLOAD_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle("Download Complete ($accountLabel)")
+            .setContentTitle("Download Complete ($label)")
             .setContentText(fileName)
             .setAutoCancel(true)
             .setContentIntent(pending)
             .build()
-        (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(fileName.hashCode(), notif)
+
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(fileName.hashCode(), notif)
     }
 }

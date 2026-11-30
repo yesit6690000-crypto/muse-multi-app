@@ -1,4 +1,4 @@
-package com.muse.multi
+package com.custom.multimuse
 
 import android.app.Application
 import android.os.Build

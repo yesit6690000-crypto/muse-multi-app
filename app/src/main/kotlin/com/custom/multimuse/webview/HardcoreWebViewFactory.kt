@@ -1,4 +1,4 @@
-package com.muse.multi.webview
+package com.custom.multimuse.webview
 
 import android.annotation.SuppressLint
 import android.content.Context
@@ -13,24 +13,24 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
-import com.muse.multi.bridge.MuseHardcoreBridge
+import com.custom.multimuse.bridge.MuseHardcoreBridge
 import org.json.JSONObject
 
 object HardcoreWebViewFactory {
 
-    // Full Chrome UA WITHOUT "; wv)" so muse.ai allows >20MB to 500MB+ file uploads
+    // Full modern Chrome User-Agent WITHOUT "; wv)" token so muse.ai allows >20MB-500MB+ file uploads
     private const val CHROME_FULL_UA =
-        "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.135 Mobile Safari/537.36"
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.39 Mobile Safari/537.36"
 
     @SuppressLint("SetJavaScriptEnabled")
     fun createAccountWebView(
         context: Context,
         accountIndex: Int,
         accountLabel: String,
-        onProgressChanged: (Int) -> Unit,
-        onUrlChanged: (String) -> Unit,
+        profileName: String? = null,
         onLaunchFileChooser: (
             filePathCallback: ValueCallback<Array<Uri>>,
             fileChooserParams: WebChromeClient.FileChooserParams
@@ -45,15 +45,30 @@ object HardcoreWebViewFactory {
             isFocusableInTouchMode = true
         }
 
-        // Isolate cookies, localStorage & IndexedDB per account tab
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-            WebViewCompat.setProfile(webView, "muse_account_$accountIndex")
+        val multiProfileSupported = runCatching {
+            WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+        }.getOrDefault(false)
+
+        if (multiProfileSupported && !profileName.isNullOrBlank()) {
+            runCatching { WebViewCompat.setProfile(webView, profileName) }
         }
 
-        val bridge = MuseHardcoreBridge(context, accountIndex, accountLabel)
+        val cookieManager = runCatching {
+            if (multiProfileSupported && !profileName.isNullOrBlank()) {
+                ProfileStore.getInstance().getProfile(profileName)?.cookieManager ?: CookieManager.getInstance()
+            } else {
+                CookieManager.getInstance()
+            }
+        }.getOrElse { CookieManager.getInstance() }
+
+        val bridge = MuseHardcoreBridge(
+            context = context,
+            accountIndex = accountIndex,
+            accountLabelProvider = { accountLabel },
+            cookieProvider = { url -> cookieManager.getCookie(url) }
+        )
         webView.addJavascriptInterface(bridge, "MuseBridge")
 
-        val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(webView, true)
 
@@ -74,6 +89,7 @@ object HardcoreWebViewFactory {
 
         val hardcoreJs = MuseJsPayloads.buildCoreHardcoreScript(accountIndex, accountLabel)
 
+        // Inject BEFORE any page JS executes (prevents early visibility/Enter/URL hooks)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             WebViewCompat.addDocumentStartJavaScript(
                 webView,
@@ -86,14 +102,12 @@ object HardcoreWebViewFactory {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 view?.evaluateJavascript(hardcoreJs, null)
-                if (url != null) onUrlChanged(url)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 view?.evaluateJavascript(hardcoreJs, null)
                 cookieManager.flush()
-                if (url != null) onUrlChanged(url)
             }
 
             override fun shouldOverrideUrlLoading(
@@ -115,11 +129,6 @@ object HardcoreWebViewFactory {
         }
 
         webView.webChromeClient = object : WebChromeClient() {
-            override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                super.onProgressChanged(view, newProgress)
-                onProgressChanged(newProgress)
-            }
-
             override fun onShowFileChooser(
                 webView: WebView?,
                 filePathCallback: ValueCallback<Array<Uri>>,
@@ -130,6 +139,7 @@ object HardcoreWebViewFactory {
             }
         }
 
+        // Native DownloadListener: handles blob:, data:, and signed HTTPS URLs directly
         webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
             if (url.startsWith("blob:") || url.startsWith("data:")) {
                 val escapedUrl = JSONObject.quote(url)
