@@ -1,0 +1,251 @@
+package com.muse.multi.webview
+
+import org.json.JSONObject
+
+object MuseJsPayloads {
+
+    fun buildCoreHardcoreScript(accountIndex: Int, accountLabel: String): String = """
+        (function() {
+            if (window.__MUSE_HARDCORE_PATCHED__) return;
+            window.__MUSE_HARDCORE_PATCHED__ = true;
+
+            const ACCOUNT_INDEX = $accountIndex;
+            const ACCOUNT_LABEL = ${JSONObject.quote(accountLabel)};
+
+            // 1. ANTI-SLEEP & ANTI-"MUSE WARMING UP"
+            try {
+                Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+                Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+                Object.defineProperty(document, 'webkitHidden', { configurable: true, get: () => false });
+                Object.defineProperty(document, 'webkitVisibilityState', { configurable: true, get: () => 'visible' });
+                document.hasFocus = () => true;
+
+                const blockedEvents = new Set(['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'freeze', 'blur']);
+                const origDocAdd = document.addEventListener.bind(document);
+                document.addEventListener = function(type, listener, options) {
+                    if (blockedEvents.has(String(type).toLowerCase())) return;
+                    return origDocAdd(type, listener, options);
+                };
+                const origWinAdd = window.addEventListener.bind(window);
+                window.addEventListener = function(type, listener, options) {
+                    if (blockedEvents.has(String(type).toLowerCase())) return;
+                    return origWinAdd(type, listener, options);
+                };
+
+                setInterval(function() {
+                    try { window.dispatchEvent(new Event('mousemove')); } catch (_) {}
+                }, 15000);
+            } catch (e) {}
+
+            // 2. NATIVE ANDROID PUSH NOTIFICATION BRIDGE
+            try {
+                function NativeAndroidNotification(title, options) {
+                    options = options || {};
+                    const body = options.body || '';
+                    const tag = options.tag || ('muse_' + ACCOUNT_INDEX + '_' + Date.now());
+                    if (window.MuseBridge && typeof window.MuseBridge.showWebNotification === 'function') {
+                        window.MuseBridge.showWebNotification(
+                            String(title || ACCOUNT_LABEL),
+                            String(body),
+                            String(tag),
+                            ACCOUNT_INDEX,
+                            ACCOUNT_LABEL
+                        );
+                    }
+                    this.title = title;
+                    this.body = body;
+                    this.tag = tag;
+                    this.close = function() {};
+                }
+                NativeAndroidNotification.permission = 'granted';
+                NativeAndroidNotification.requestPermission = function(cb) {
+                    if (typeof cb === 'function') cb('granted');
+                    return Promise.resolve('granted');
+                };
+                window.Notification = NativeAndroidNotification;
+
+                if ('serviceWorker' in navigator && window.ServiceWorkerRegistration) {
+                    const origShow = ServiceWorkerRegistration.prototype.showNotification;
+                    ServiceWorkerRegistration.prototype.showNotification = function(title, options) {
+                        new NativeAndroidNotification(title, options);
+                        if (origShow) {
+                            try { return origShow.apply(this, arguments); } catch (_) {}
+                        }
+                        return Promise.resolve();
+                    };
+                }
+            } catch (e) {}
+
+            // 3. ZERO-FAIL BLOB & STREAMING DOWNLOADER (FIXES TypeError: Failed to fetch)
+            try {
+                window.__MUSE_BLOB_REGISTRY__ = window.__MUSE_BLOB_REGISTRY__ || new Map();
+                const origCreateObjectURL = URL.createObjectURL.bind(URL);
+                const origRevokeObjectURL = URL.revokeObjectURL.bind(URL);
+
+                URL.createObjectURL = function(obj) {
+                    const url = origCreateObjectURL(obj);
+                    if (obj instanceof Blob) {
+                        window.__MUSE_BLOB_REGISTRY__.set(url, obj);
+                    }
+                    return url;
+                };
+
+                URL.revokeObjectURL = function(url) {
+                    setTimeout(function() {
+                        window.__MUSE_BLOB_REGISTRY__.delete(url);
+                        try { origRevokeObjectURL(url); } catch (_) {}
+                    }, 180000);
+                };
+
+                function sanitizeFileName(name, mime) {
+                    let clean = (name || '').trim().replace(/[\\\\/:*?"<>|]/g, '_');
+                    if (!clean) clean = 'Muse_Export_' + Date.now();
+                    if (!clean.includes('.') && mime) {
+                        if (mime.includes('epub')) clean += '.epub';
+                        else if (mime.includes('pdf')) clean += '.pdf';
+                        else if (mime.includes('zip')) clean += '.zip';
+                        else if (mime.includes('json')) clean += '.json';
+                        else if (mime.includes('markdown') || mime.includes('md')) clean += '.md';
+                        else if (mime.includes('csv')) clean += '.csv';
+                    }
+                    return clean;
+                }
+
+                async function streamBlobToNative(blob, fileName) {
+                    if (!window.MuseBridge) return false;
+                    const finalName = sanitizeFileName(fileName, blob.type);
+                    const mimeType = blob.type || 'application/octet-stream';
+                    const downloadId = 'dl_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+                    const totalBytes = blob.size;
+                    const CHUNK_SIZE = 1024 * 1024;
+
+                    window.MuseBridge.startChunkedDownload(downloadId, finalName, mimeType, totalBytes);
+                    try {
+                        let offset = 0;
+                        while (offset < totalBytes) {
+                            const slice = blob.slice(offset, offset + CHUNK_SIZE);
+                            const base64Chunk = await new Promise(function(resolve, reject) {
+                                const reader = new FileReader();
+                                reader.onload = function() {
+                                    const res = reader.result || '';
+                                    const idx = res.indexOf(',');
+                                    resolve(idx >= 0 ? res.slice(idx + 1) : res);
+                                };
+                                reader.onerror = () => reject(reader.error);
+                                reader.readAsDataURL(slice);
+                            });
+                            window.MuseBridge.appendDownloadChunk(downloadId, base64Chunk);
+                            offset += CHUNK_SIZE;
+                        }
+                        window.MuseBridge.finishChunkedDownload(downloadId);
+                        return true;
+                    } catch (err) {
+                        window.MuseBridge.cancelChunkedDownload(downloadId, String(err));
+                        return false;
+                    }
+                }
+
+                window.__museHandleDownloadHref = async function(href, suggestedName) {
+                    if (!href) return false;
+                    if (href.startsWith('blob:')) {
+                        const cachedBlob = window.__MUSE_BLOB_REGISTRY__.get(href);
+                        if (cachedBlob) {
+                            return await streamBlobToNative(cachedBlob, suggestedName);
+                        }
+                        try {
+                            const resp = await fetch(href);
+                            const fetchedBlob = await resp.blob();
+                            return await streamBlobToNative(fetchedBlob, suggestedName);
+                        } catch (e) {
+                            if (window.MuseBridge) window.MuseBridge.notifyError('Blob expired: ' + e.message);
+                            return false;
+                        }
+                    } else if (href.startsWith('data:')) {
+                        try {
+                            const resp = await fetch(href);
+                            const dataBlob = await resp.blob();
+                            return await streamBlobToNative(dataBlob, suggestedName);
+                        } catch (e) {
+                            return false;
+                        }
+                    } else if (href.startsWith('http://') || href.startsWith('https://')) {
+                        if (window.MuseBridge) {
+                            window.MuseBridge.downloadUrlNatively(href, navigator.userAgent, suggestedName || '', '', document.cookie || '');
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+
+                const origAnchorClick = HTMLAnchorElement.prototype.click;
+                HTMLAnchorElement.prototype.click = function() {
+                    const href = this.getAttribute('href') || this.href || '';
+                    const dlAttr = this.getAttribute('download');
+                    if (href.startsWith('blob:') || href.startsWith('data:') || dlAttr !== null) {
+                        window.__museHandleDownloadHref(href, dlAttr || this.download || '');
+                        return;
+                    }
+                    return origAnchorClick.apply(this, arguments);
+                };
+
+                document.addEventListener('click', function(e) {
+                    const anchor = e.target && e.target.closest ? e.target.closest('a') : null;
+                    if (!anchor) return;
+                    const href = anchor.getAttribute('href') || anchor.href || '';
+                    const dlAttr = anchor.getAttribute('download');
+                    if (href.startsWith('blob:') || href.startsWith('data:') || dlAttr !== null) {
+                        e.preventDefault();
+                        e.stopImmediatePropagation();
+                        window.__museHandleDownloadHref(href, dlAttr || anchor.download || '');
+                    }
+                }, true);
+            } catch (e) {}
+
+            // 4. KEYBOARD ENTER -> NEWLINE (BLOCK AUTO-SEND ON PHONE KEYBOARD ENTER)
+            try {
+                function insertNewline(el) {
+                    if (!el) return;
+                    const tag = (el.tagName || '').toUpperCase();
+                    if (tag === 'TEXTAREA' || (tag === 'INPUT' && el.type === 'text')) {
+                        const start = el.selectionStart || 0;
+                        const end = el.selectionEnd || 0;
+                        const val = el.value || '';
+                        const nextVal = val.slice(0, start) + '\n' + val.slice(end);
+                        const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set
+                            || Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                        if (setter) setter.call(el, nextVal); else el.value = nextVal;
+                        el.selectionStart = el.selectionEnd = start + 1;
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        return;
+                    }
+                    if (el.isContentEditable) {
+                        const shiftEnter = new KeyboardEvent('keydown', {
+                            key: 'Enter', code: 'Enter', keyCode: 13, which: 13,
+                            shiftKey: true, bubbles: true, cancelable: true
+                        });
+                        el.dispatchEvent(shiftEnter);
+                        if (!shiftEnter.defaultPrevented) {
+                            document.execCommand('insertLineBreak');
+                        }
+                    }
+                }
+
+                function blockEnterSend(e) {
+                    const isEnter = (e.key === 'Enter' || e.keyCode === 13 || e.which === 13);
+                    if (!isEnter || e.shiftKey) return;
+                    const active = document.activeElement;
+                    if (!active) return;
+                    const tag = (active.tagName || '').toUpperCase();
+                    if (tag === 'TEXTAREA' || active.isContentEditable) {
+                        e.preventDefault();
+                        e.stopImmediatePropagation();
+                        if (e.type === 'keydown') insertNewline(active);
+                    }
+                }
+
+                window.addEventListener('keydown', blockEnterSend, true);
+                window.addEventListener('keypress', blockEnterSend, true);
+            } catch (e) {}
+        })();
+    """.trimIndent()
+}
