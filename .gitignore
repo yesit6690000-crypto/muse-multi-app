@@ -1,0 +1,29 @@
+# Muse bundle installer backups & local bundle archives
+.muse_backup/
+muse-multi-app-merged-*.json
+
+# Android / Gradle build outputs
+.gradle/
+build/
+app/build/
+captures/
+.cxx/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Signing secrets (NEVER commit!)
+*.jks
+*.keystore
+*.p12
+keystore.properties
+
+# IDE & OS clutter
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+__pycache__/
+*.py[cod]

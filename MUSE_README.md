@@ -1,4 +1,4 @@
-# Muse Multi-Account v9.0
+# Muse Multi-Account v10.0
 
 Merged project: the multi-app builder (v8.1) + the Hardcore Fix Pack (v2.0), re-engineered as one codebase.
 
@@ -22,3 +22,14 @@ It backs up anything it overwrites and moves the old `com/muse/multi` fix-pack f
 | Security | Per-WebView nonce + trusted-host gate on the JS bridge, debug-only WebView inspector |
 
 All toggles live in the tools menu (🔋 Background engine, 🔔 Muse alerts, ↵ Enter = newline, ⚡ Battery unrestricted) and the ⌘ command palette.
+
+## New in v10
+| Area | Behaviour |
+|---|---|
+| 📥 Downloads | In-app list of everything saved from Muse: Open, Share, Delete, Clear list |
+| 🛠 Setup check | One screen for engine, notifications, battery and phone-maker autostart, each with a one-tap fix |
+| Survival | Xiaomi / Huawei / Oppo / Vivo / Samsung / OnePlus / Asus autostart screens are opened directly |
+| Crash-loop guard | A crashed account is rebuilt with back-off, other tabs are freed first, gives up after 6 strikes |
+| Memory | With the engine ON, background tabs are only dropped when Android reports critical memory |
+| Downloads | Free-space check, integrity check, 3 retries, plain-language error messages, history recorded |
+| CI | Build reports are uploaded automatically when a build fails |

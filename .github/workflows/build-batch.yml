@@ -1,27 +1,42 @@
-name: Build Multiple Muse APKs (Batch Matrix)
+name: Build Multiple Muse APKs (v10 Pro Batch Matrix)
 
 on:
   workflow_dispatch:
     inputs:
       app_numbers:
-        description: 'Comma-separated App Numbers (e.g. 4,5,6 or 4,5,6,7)'
+        description: 'Comma-separated App Numbers (1-12 items, e.g. 4,5,6 or 4,5,6,7)'
         required: true
         default: '4,5,6'
         type: string
+      build_variant:
+        description: 'Build variant (debug works immediately; release uses keystore secrets if set)'
+        required: true
+        default: 'debug'
+        type: choice
+        options:
+          - debug
+          - release
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-muse-batch-${{ github.ref }}-${{ github.event.inputs.app_numbers || '4,5,6' }}
+  group: build-muse-v10-batch-${{ github.ref }}-${{ github.event.inputs.app_numbers || '4,5,6' }}-${{ github.event.inputs.build_variant || 'debug' }}
   cancel-in-progress: true
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.parse.outputs.matrix }}
     steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run static pre-flight doctor before matrix fan-out
+        run: python3 muse_ci_doctor.py --local-only --strict
+
       - name: Parse and validate app numbers
         id: parse
         run: |
@@ -53,6 +68,8 @@ jobs:
       fail-fast: false
       matrix:
         app_num: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    env:
+      VARIANT: ${{ github.event.inputs.build_variant || 'debug' }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -100,23 +117,92 @@ jobs:
         with:
           gradle-version: '8.11.1'
 
-      - name: Build Muse ${{ matrix.app_num }} APK
-        run: gradle assembleDebug -PappNum="${{ matrix.app_num }}" --no-daemon --stacktrace
+      - name: Build Muse ${{ matrix.app_num }} APK (${{ env.VARIANT }})
+        run: |
+          if [ "$VARIANT" = "release" ]; then
+            gradle assembleRelease -PappNum="${{ matrix.app_num }}" --no-daemon --stacktrace
+          else
+            gradle assembleDebug -PappNum="${{ matrix.app_num }}" --no-daemon --stacktrace
+          fi
 
-      - name: Package Muse-${{ matrix.app_num }}-v9.apk
-        run: cp app/build/outputs/apk/debug/app-debug.apk "Muse-${{ matrix.app_num }}-v9.apk"
+      - name: Package, optional release-sign & generate SHA-256
+        id: pkg
+        env:
+          MUSE_KEYSTORE_B64: ${{ secrets.MUSE_KEYSTORE_B64 }}
+          MUSE_KEYSTORE_PASS: ${{ secrets.MUSE_KEYSTORE_PASS }}
+          MUSE_KEY_ALIAS: ${{ secrets.MUSE_KEY_ALIAS }}
+          MUSE_KEY_PASS: ${{ secrets.MUSE_KEY_PASS }}
+        run: |
+          mkdir -p dist
+          if [ "$VARIANT" = "release" ]; then
+            UNSIGNED="app/build/outputs/apk/release/app-release-unsigned.apk"
+            OUT_APK="dist/Muse-${{ matrix.app_num }}-v10-release.apk"
+            if [ -n "$MUSE_KEYSTORE_B64" ] && [ -n "$MUSE_KEYSTORE_PASS" ] && [ -n "$MUSE_KEY_ALIAS" ]; then
+              SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+              BT_DIR="$(ls -d "$SDK_DIR"/build-tools/* | sort -V | tail -n 1)"
+              echo "$MUSE_KEYSTORE_B64" | base64 -d > /tmp/muse-release.jks
+              "$BT_DIR/zipalign" -f -p 4 "$UNSIGNED" /tmp/aligned.apk
+              "$BT_DIR/apksigner" sign \
+                --ks /tmp/muse-release.jks \
+                --ks-key-alias "$MUSE_KEY_ALIAS" \
+                --ks-pass "pass:$MUSE_KEYSTORE_PASS" \
+                --key-pass "pass:${MUSE_KEY_PASS:-$MUSE_KEYSTORE_PASS}" \
+                --out "$OUT_APK" /tmp/aligned.apk
+              "$BT_DIR/apksigner" verify "$OUT_APK"
+              rm -f /tmp/muse-release.jks /tmp/aligned.apk
+              SIGN_STATE="Release (Signed)"
+            else
+              echo "::warning::Release keystore secrets not set; uploading unsigned release APK (use debug variant for instant sideload)"
+              cp "$UNSIGNED" "$OUT_APK"
+              SIGN_STATE="Release (Unsigned)"
+            fi
+          else
+            OUT_APK="dist/Muse-${{ matrix.app_num }}-v10.apk"
+            cp app/build/outputs/apk/debug/app-debug.apk "$OUT_APK"
+            SIGN_STATE="Debug (Auto-Signed)"
+          fi
 
-      - name: Upload Muse-${{ matrix.app_num }}-v9-APK
+          (cd dist && sha256sum "$(basename "$OUT_APK")" > "$(basename "$OUT_APK").sha256")
+          SHA="$(awk '{print $1}' "${OUT_APK}.sha256")"
+          SIZE_MB="$(awk -v b="$(stat -c%s "$OUT_APK")" 'BEGIN{printf "%.2f MB", b/1048576}')"
+          echo "apk_file=$(basename "$OUT_APK")" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+          echo "size_mb=$SIZE_MB" >> "$GITHUB_OUTPUT"
+          echo "sign_state=$SIGN_STATE" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Muse-${{ matrix.app_num }}-v10-APK
         uses: actions/upload-artifact@v4
         with:
-          name: Muse-${{ matrix.app_num }}-v9-APK
-          path: Muse-${{ matrix.app_num }}-v9.apk
+          name: Muse-${{ matrix.app_num }}-v10-APK
+          path: |
+            dist/${{ steps.pkg.outputs.apk_file }}
+            dist/${{ steps.pkg.outputs.apk_file }}.sha256
           if-no-files-found: error
           retention-days: 30
 
+      - name: Upload build reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Muse-${{ matrix.app_num }}-batch-build-reports
+          path: |
+            app/build/reports
+            app/build/outputs/logs
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Write Build Summary
         run: |
-          echo "### Muse ${{ matrix.app_num }} Built Successfully" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Artifact:** \`Muse-${{ matrix.app_num }}-v9-APK\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Package ID:** \`com.custom.multimuse.m${{ matrix.app_num }}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **App Label:** \`Muse ${{ matrix.app_num }}\`" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Muse ${{ matrix.app_num }} (v10.0) Built Successfully"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Artifact | \`Muse-${{ matrix.app_num }}-v10-APK\` |"
+            echo "| File | \`${{ steps.pkg.outputs.apk_file }}\` |"
+            echo "| Package ID | \`com.custom.multimuse.m${{ matrix.app_num }}\` |"
+            echo "| App Label | \`Muse ${{ matrix.app_num }}\` |"
+            echo "| Signing | ${{ steps.pkg.outputs.sign_state }} |"
+            echo "| Size | ${{ steps.pkg.outputs.size_mb }} |"
+            echo "| SHA-256 | \`${{ steps.pkg.outputs.sha256 }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

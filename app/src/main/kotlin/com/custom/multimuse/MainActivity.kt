@@ -2446,6 +2446,8 @@ class MainActivity : AppCompatActivity() {
         acts += Act("🔔", "Muse alerts", active = nativeNotificationsEnabled()) { toggleNativeNotifications() }
         acts += Act("↵", "Enter = newline", active = enterNewlineEnabled()) { toggleEnterNewline() }
         acts += Act("⚡", "Battery unrestricted", active = isIgnoringBatteryOptimizations()) { requestBatteryExemption() }
+        acts += Act("🛠", "Setup check") { showEngineSetupCard() }
+        acts += Act("📥", "Downloads") { showDownloadsManager() }
         acts += Act("🔄", "Reload all") {
             webViews.values.toList().forEach { runCatching { it.reload() } }
             toast("Reloading ${webViews.size} accounts")
@@ -3088,13 +3090,6 @@ class MainActivity : AppCompatActivity() {
                 wv.destroy()
             }
         }
-    }
-
-    private fun recoverTab(slot: Int) {
-        discardWebView(slot)
-        if (!slotOrder.contains(slot)) return
-        if (slot == activeSlot) switchAccount(slot, forceNewLoad = false) else highlightActiveTab(activeSlot)
-        toast("Account recovered after a WebView crash")
     }
 
     private fun trimBackgroundWebViews(keepSlot: Int, limit: Int = maxHotWebViews) {
@@ -4077,6 +4072,8 @@ class MainActivity : AppCompatActivity() {
         items += PaletteItem("🔔", "Muse alerts", if (nativeNotificationsEnabled()) "Currently ON" else "Currently OFF") { toggleNativeNotifications() }
         items += PaletteItem("↵", "Enter = newline", if (enterNewlineEnabled()) "Currently ON — Send button submits" else "Currently OFF") { toggleEnterNewline() }
         items += PaletteItem("⚡", "Battery unrestricted", "Stop Android from freezing Muse in background") { requestBatteryExemption() }
+        items += PaletteItem("🛠", "Setup check", "Engine, notifications, battery & autostart in one screen") { showEngineSetupCard() }
+        items += PaletteItem("📥", "Downloads", "Open, share or delete files saved from Muse") { showDownloadsManager() }
         items += PaletteItem("🌐", "Network & VPN", "Proxy, system VPN, live IP collision check") { showNetworkControlDialog() }
         items += PaletteItem("🔎", "Find in page", "Search text on this page") { openFindBar() }
         items += PaletteItem("↻", "Reload", "Reload current account") { webViews[slot]?.reload() }
@@ -4159,6 +4156,7 @@ class MainActivity : AppCompatActivity() {
         sb.append("Accounts: ${slotOrder.size} total • ${webViews.size} warm • Sessions: ${slotOrder.count { hasSession(it) }}/${slotOrder.size}\n")
         sb.append("UA: ${getSlotUserAgent(activeSlot).take(120)}\n")
         sb.append("Background engine: ${if (!keepAliveEnabled()) "off" else if (MuseKeepAliveService.isRunning) "ON (service running)" else "ON (service NOT running)"} • Battery: ${if (isIgnoringBatteryOptimizations()) "unrestricted" else "optimized (may freeze)"}\n")
+        sb.append("Storage free: ${runCatching { android.text.format.Formatter.formatShortFileSize(this, android.os.StatFs(Environment.getExternalStorageDirectory().path).availableBytes) }.getOrDefault("?")} • Downloads saved: ${readDownloads().size} • Script injection: ${if (docStartSupported) "document-start" else "fallback"}\n")
         sb.append("Notifications: ${if (NotificationManagerCompat.from(this).areNotificationsEnabled()) "allowed" else "BLOCKED"} • Muse alerts: ${if (nativeNotificationsEnabled()) "on" else "off"} • Enter=newline: ${if (enterNewlineEnabled()) "on" else "off"}\n")
 
         val crashes = CrashGuard.crashes(prefs)
@@ -4524,8 +4522,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showWelcomeIfNeeded() {
-        if (prefs.getBoolean("welcome_v9", false)) return
-        prefs.edit().putBoolean("welcome_v9", true).apply()
+        if (prefs.getBoolean("welcome_v10", false)) return
+        prefs.edit().putBoolean("welcome_v10", true).apply()
         mainHandler.postDelayed({ if (!isFinishing && !needsUnlock) showWelcomeStep(0) }, 700)
     }
 
@@ -4540,7 +4538,7 @@ class MainActivity : AppCompatActivity() {
             "🎬  Built for video & safety" to
                 "Fullscreen rotates to landscape and keeps the screen awake. Use ⌘ in the top bar for instant search across accounts, 2FA codes, history and saved pages.",
             "🔋  Background engine, alerts & big files" to
-                "v9 keeps Muse running when you leave the app, alerts you when a task finishes, streams 1 GB+ uploads, saves blob / signed downloads (Bangla file names too) and makes keyboard Enter a new line. Manage all of it from the tools menu."
+                "v9 keeps Muse running when you leave the app, alerts you when a task finishes, streams 1 GB+ uploads, saves blob / signed downloads (Bangla file names too) and makes keyboard Enter a new line. New in v10: 🛠 Setup check fixes every background setting in one tap, and 📥 Downloads lets you open, share or delete saved files. Find both in the tools menu."
         )
         val (title, message) = pages[step]
         val last = step == pages.lastIndex
@@ -4763,6 +4761,10 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        override fun onDownloadSaved(name: String, mime: String, uri: String, size: Long) {
+            mainHandler.post { recordDownload(name, mime, uri, size) }
+        }
+
         override fun onSignupBlocked(slot: Int) {
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
@@ -4773,6 +4775,416 @@ class MainActivity : AppCompatActivity() {
                     showMetaSignupAssistant()
                 }
             }
+        }
+    }
+
+    // ==================== V10: DOWNLOAD MANAGER, SETUP CHECK, OEM SURVIVAL, CRASH-LOOP GUARD ====================
+
+    private fun readDownloads(): MutableList<JSONObject> {
+        val out = mutableListOf<JSONObject>()
+        val raw = prefs.getString("dl_history", null) ?: return out
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { out.add(it) }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    private fun writeDownloads(list: List<JSONObject>) {
+        val arr = JSONArray()
+        list.take(40).forEach { arr.put(it) }
+        prefs.edit().putString("dl_history", arr.toString()).apply()
+    }
+
+    private fun recordDownload(name: String, mime: String, uri: String, size: Long) {
+        safe("record-download") {
+            val list = readDownloads()
+            list.add(
+                0,
+                JSONObject()
+                    .put("name", name)
+                    .put("mime", mime)
+                    .put("uri", uri)
+                    .put("size", size)
+                    .put("at", System.currentTimeMillis())
+            )
+            writeDownloads(list)
+        }
+    }
+
+    private fun iconForMime(mime: String): String = when {
+        mime.startsWith("image/") -> "🖼"
+        mime.startsWith("video/") -> "🎬"
+        mime.startsWith("audio/") -> "🎵"
+        mime.contains("pdf") -> "📕"
+        mime.contains("zip") || mime.contains("compressed") -> "🗜"
+        mime.contains("epub") || mime.startsWith("text/") -> "📄"
+        else -> "📦"
+    }
+
+    private fun openDownload(entry: JSONObject) {
+        val uri = entry.optString("uri")
+        if (uri.isBlank()) {
+            toast("File location unknown — look in Downloads/Muse", true)
+            return
+        }
+        try {
+            startActivity(
+                Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(Uri.parse(uri), entry.optString("mime").ifBlank { "*/*" })
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            )
+        } catch (_: Exception) {
+            toast("No app can open this file — find it in Downloads/Muse", true)
+        }
+    }
+
+    private fun shareDownload(entry: JSONObject) {
+        val uri = entry.optString("uri")
+        if (uri.isBlank()) {
+            toast("File location unknown — look in Downloads/Muse", true)
+            return
+        }
+        try {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = entry.optString("mime").ifBlank { "*/*" }
+                putExtra(Intent.EXTRA_STREAM, Uri.parse(uri))
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(send, "Share ${entry.optString("name")}"))
+        } catch (_: Exception) {
+            toast("Could not share this file", true)
+        }
+    }
+
+    private fun removeDownloadEntry(entry: JSONObject, deleteFile: Boolean) {
+        val uriStr = entry.optString("uri")
+        val at = entry.optLong("at")
+        if (deleteFile && uriStr.startsWith("content://media")) {
+            runCatching { contentResolver.delete(Uri.parse(uriStr), null, null) }
+        }
+        writeDownloads(readDownloads().filter { it.optLong("at") != at || it.optString("uri") != uriStr })
+    }
+
+    /** In-app list of everything saved from Muse (exports, blobs, signed links) with Open / Share / Delete. */
+    private fun showDownloadsManager() {
+        val entries = readDownloads()
+        val fmt = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault())
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        var dialog: Dialog? = null
+
+        fun mini(label: String, hex: String, onTap: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor(hex))
+            background = strokedPill("#1E1E27", "#34343F", 10, 1)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(8) }
+            applyTouchInteractions(this)
+            setOnClickListener { onTap() }
+        }
+
+        if (entries.isEmpty()) {
+            list.addView(TextView(this).apply {
+                text = "No downloads yet.\nExports, blobs and files you save from Muse will appear here."
+                textSize = 12.5f
+                setTextColor(Color.parseColor("#A1A1AA"))
+                setLineSpacing(0f, 1.15f)
+                setPadding(0, dp(6), 0, dp(6))
+            })
+        }
+
+        for (entry in entries) {
+            val name = entry.optString("name", "file")
+            val mime = entry.optString("mime", "")
+            val size = entry.optLong("size", 0L)
+            val at = entry.optLong("at", 0L)
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = strokedPill("#18181F", "#2A2A35", 12, 1)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) }
+            }
+            row.addView(TextView(this).apply {
+                text = "${iconForMime(mime)}  $name"
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#F4F4F5"))
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.MIDDLE
+            })
+            row.addView(TextView(this).apply {
+                text = android.text.format.Formatter.formatShortFileSize(this@MainActivity, size) +
+                    " • " + fmt.format(Date(at))
+                textSize = 11f
+                setTextColor(Color.parseColor("#8B8B98"))
+                setPadding(0, dp(3), 0, 0)
+            })
+            val actions = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(8), 0, 0)
+            }
+            actions.addView(mini("Open", "#34D399") { dialog?.dismiss(); openDownload(entry) })
+            actions.addView(mini("Share", "#A5B4FC") { dialog?.dismiss(); shareDownload(entry) })
+            actions.addView(mini("Delete", "#FCA5A5") {
+                dialog?.dismiss()
+                confirmCard("Delete ${name.take(40)}?", "The file is removed from your phone's Downloads/Muse folder.", "Delete", danger = true) {
+                    removeDownloadEntry(entry, deleteFile = true)
+                    showDownloadsManager()
+                }
+            })
+            row.addView(actions)
+            list.addView(row)
+        }
+
+        dialog = showCard(
+            title = "📥 Downloads (${entries.size})",
+            content = list,
+            buttons = if (entries.isEmpty()) {
+                listOf(DlgBtn("Close", "#A1A1AA"))
+            } else {
+                listOf(
+                    DlgBtn("Clear list", "#FCA5A5") {
+                        writeDownloads(emptyList())
+                        toast("Download list cleared (files kept)")
+                    },
+                    DlgBtn("Close", "#A1A1AA")
+                )
+            },
+            bottom = true
+        )
+    }
+
+    // ----- setup check & OEM survival -----
+
+    private fun openAppDetails() {
+        try {
+            startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+            )
+        } catch (_: Exception) {
+            toast("Open Settings → Apps → $instanceDisplayName", true)
+        }
+    }
+
+    private fun openNotificationSettings() {
+        try {
+            startActivity(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                }
+            )
+        } catch (_: Exception) {
+            openAppDetails()
+        }
+    }
+
+    private fun isAggressiveOem(): Boolean = Build.MANUFACTURER.lowercase(Locale.US) in setOf(
+        "xiaomi", "redmi", "poco", "huawei", "honor", "oppo", "realme", "vivo", "iqoo",
+        "oneplus", "samsung", "asus", "tecno", "infinix", "itel", "meizu", "lenovo"
+    )
+
+    /** Many phone makers add a second "autostart / protected apps" switch on top of Android's battery setting. */
+    private fun openOemAutostartSettings() {
+        val candidates = listOf(
+            "com.miui.securitycenter" to "com.miui.permcenter.autostart.AutoStartManagementActivity",
+            "com.huawei.systemmanager" to "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+            "com.huawei.systemmanager" to "com.huawei.systemmanager.optimize.process.ProtectActivity",
+            "com.coloros.safecenter" to "com.coloros.safecenter.permission.startup.StartupAppListActivity",
+            "com.oppo.safe" to "com.oppo.safe.permission.startup.StartupAppListActivity",
+            "com.vivo.permissionmanager" to "com.vivo.permissionmanager.activity.BgStartUpManagerActivity",
+            "com.iqoo.secure" to "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity",
+            "com.samsung.android.lool" to "com.samsung.android.sm.ui.battery.BatteryActivity",
+            "com.oneplus.security" to "com.oneplus.security.chainlaunch.view.ChainLaunchAppListActivity",
+            "com.asus.mobilemanager" to "com.asus.mobilemanager.powersaver.PowerSaverSettings"
+        )
+        for ((pkg, cls) in candidates) {
+            try {
+                startActivity(
+                    Intent().apply {
+                        component = android.content.ComponentName(pkg, cls)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+                return
+            } catch (_: Exception) {
+            }
+        }
+        openAppDetails()
+        toast("Set Battery → Unrestricted and allow Autostart for this app", true)
+    }
+
+    /** One screen that shows what keeps Muse alive in the background and fixes each item with one tap. */
+    private fun showEngineSetupCard() {
+        val engineOn = keepAliveEnabled()
+        val engineRunning = MuseKeepAliveService.isRunning
+        val notifOk = NotificationManagerCompat.from(this).areNotificationsEnabled()
+        val batteryOk = isIgnoringBatteryOptimizations()
+
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        var dialog: Dialog? = null
+
+        fun row(ok: Boolean?, title: String, sub: String, fixLabel: String?, fix: () -> Unit) {
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = strokedPill("#18181F", "#2A2A35", 12, 1)
+                setPadding(dp(12), dp(10), dp(10), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) }
+            }
+            box.addView(TextView(this).apply {
+                text = when (ok) {
+                    true -> "✅"
+                    false -> "⚠️"
+                    null -> "ℹ️"
+                }
+                textSize = 16f
+                setPadding(0, 0, dp(10), 0)
+            })
+            val texts = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            texts.addView(TextView(this).apply {
+                text = title
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#F4F4F5"))
+            })
+            texts.addView(TextView(this).apply {
+                text = sub
+                textSize = 11.5f
+                setTextColor(Color.parseColor("#A1A1AA"))
+                setPadding(0, dp(2), 0, 0)
+            })
+            box.addView(texts)
+            if (fixLabel != null) {
+                box.addView(TextView(this).apply {
+                    text = fixLabel
+                    textSize = 12f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#A5B4FC"))
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                    applyTouchInteractions(this)
+                    setOnClickListener {
+                        dialog?.dismiss()
+                        fix()
+                    }
+                })
+            }
+            body.addView(box)
+        }
+
+        row(
+            engineOn && engineRunning,
+            "Background engine",
+            if (!engineOn) "Turned off — Muse pauses when you leave the app"
+            else if (engineRunning) "Running — generations continue in the background"
+            else "Not running yet",
+            if (engineOn && engineRunning) null else "Enable"
+        ) {
+            if (!keepAliveEnabled()) toggleKeepAlive() else startBackgroundEngineIfEnabled()
+        }
+        row(
+            notifOk,
+            "Notifications",
+            if (notifOk) "Allowed — you get alerts when a task finishes" else "Blocked — no finish alerts and no engine notice",
+            if (notifOk) null else "Allow"
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasPerm(Manifest.permission.POST_NOTIFICATIONS)) {
+                try {
+                    notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } catch (_: Exception) {
+                    openNotificationSettings()
+                }
+            } else {
+                openNotificationSettings()
+            }
+        }
+        row(
+            batteryOk,
+            "Battery: unrestricted",
+            if (batteryOk) "Android will not freeze Muse" else "Optimized — Android may freeze Muse in the background",
+            if (batteryOk) null else "Fix"
+        ) { requestBatteryExemption() }
+        if (isAggressiveOem()) {
+            row(
+                null,
+                "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} autostart / protected apps",
+                "Your phone maker adds an extra switch. Allow autostart for this app.",
+                "Open"
+            ) { openOemAutostartSettings() }
+        }
+        row(
+            null,
+            "Downloads",
+            "${readDownloads().size} saved • stored in Downloads/Muse",
+            "View"
+        ) { showDownloadsManager() }
+
+        dialog = showCard(
+            title = "🛠 Setup check",
+            content = body,
+            buttons = listOf(DlgBtn("Close", "#A1A1AA")),
+            bottom = true
+        )
+    }
+
+    // ----- crash-loop guard -----
+
+    private val renderCrashTimes = mutableMapOf<Int, MutableList<Long>>()
+
+    /**
+     * Rebuilds an account after its renderer died. Crashes are usually out-of-memory, so repeated crashes free the
+     * other warm tabs first, wait with exponential back-off, and stop after 6 strikes instead of looping forever.
+     */
+    private fun recoverTab(slot: Int) {
+        val now = SystemClock.elapsedRealtime()
+        val times = renderCrashTimes.getOrPut(slot) { mutableListOf() }
+        times.removeAll { now - it > 90_000L }
+        times.add(now)
+        val strikes = times.size
+
+        discardWebView(slot)
+        if (!slotOrder.contains(slot)) return
+
+        if (strikes >= 6) {
+            toast("This account keeps crashing — update Android System WebView or use Health Center ▸ Repair", true)
+            highlightActiveTab(activeSlot)
+            return
+        }
+
+        trimBackgroundWebViews(slot, if (strikes >= 2) 1 else 2)
+
+        val rebuild: () -> Unit = {
+            if (!isFinishing && !isDestroyed && slotOrder.contains(slot) && !webViews.containsKey(slot)) {
+                if (slot == activeSlot) switchAccount(slot, forceNewLoad = false) else highlightActiveTab(activeSlot)
+            }
+        }
+        if (strikes <= 1) {
+            rebuild()
+            toast("Account recovered after a WebView crash")
+        } else {
+            val delayMs = minOf(30_000L, 1_500L shl (strikes - 1))
+            toast("Account crashed ($strikes×) — retrying in ${delayMs / 1000}s…", true)
+            mainHandler.postDelayed({ rebuild() }, delayMs)
         }
     }
 
@@ -4803,7 +5215,12 @@ class MainActivity : AppCompatActivity() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW && slotOrder.contains(activeSlot)) {
+        val trimFrom = if (keepAliveEnabled()) {
+            android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        } else {
+            android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+        }
+        if (level >= trimFrom && slotOrder.contains(activeSlot)) {
             trimBackgroundWebViews(activeSlot, 2)
             highlightActiveTab(activeSlot)
         }

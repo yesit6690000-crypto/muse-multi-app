@@ -61,6 +61,7 @@ class MuseHardcoreBridge(
         fun hasLegacyStoragePermission(): Boolean
         fun requestLegacyStoragePermission()
         fun onSignupBlocked(slot: Int)
+        fun onDownloadSaved(name: String, mime: String, uri: String, size: Long)
     }
 
     private class DownloadSession(
@@ -267,7 +268,7 @@ class MuseHardcoreBridge(
             true
         } catch (e: Exception) {
             activeDownloads.remove(downloadId)
-            abortSession(session, e.message ?: "Write error")
+            abortSession(session, friendlyError(e))
             false
         }
     }
@@ -277,11 +278,16 @@ class MuseHardcoreBridge(
         if (!authorized(token) || downloadId == null) return false
         val session = activeDownloads.remove(downloadId) ?: return false
         return try {
+            if (session.totalBytes > 0 && session.written != session.totalBytes) {
+                abortSession(session, "Incomplete file (${session.written} of ${session.totalBytes} bytes) — please retry")
+                return false
+            }
             session.out.flush()
             session.out.close()
             finalizeOutputTarget(session)
             toast("Saved: ${session.fileName}")
             postDownloadCompleteNotification(session)
+            recordSaved(session)
             true
         } catch (e: Exception) {
             abortSession(session, e.message ?: "Finalize failed")
@@ -329,7 +335,7 @@ class MuseHardcoreBridge(
                 val cookies = callbacks.cookiesFor(url)
                 if (cookies.isNotBlank()) builder.header("Cookie", cookies)
 
-                http.newCall(builder.build()).execute().use { response ->
+                executeWithRetry(builder.build()).use { response ->
                     if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
                     val body = response.body ?: throw IOException("Empty response body")
                     val disposition = response.header("Content-Disposition") ?: contentDisposition
@@ -356,22 +362,26 @@ class MuseHardcoreBridge(
                             postProgress(s)
                         }
                     }
+                    if (body.contentLength() > 0 && s.written != body.contentLength()) {
+                        throw IOException("Incomplete download (${s.written} of ${body.contentLength()} bytes)")
+                    }
                     s.out.flush()
                     s.out.close()
                     activeDownloads.remove(s.id)
                     finalizeOutputTarget(s)
                     toast("Saved to Downloads/Muse: ${s.fileName}")
                     postDownloadCompleteNotification(s)
+                    recordSaved(s)
                 }
             } catch (e: Exception) {
                 session?.let {
                     activeDownloads.remove(it.id)
-                    abortSession(it, e.message ?: "Download failed")
+                    abortSession(it, friendlyError(e))
                 }
                 if (!streamStarted && onFallback != null) {
                     mainHandler.post { runCatching { onFallback() } }
                 } else if (session == null) {
-                    toast("Download failed: ${e.message}")
+                    toast("Download failed: ${friendlyError(e)}")
                 }
             }
         }
@@ -381,7 +391,68 @@ class MuseHardcoreBridge(
     // Storage helpers
     // ---------------------------------------------------------------------------------------------
 
+    /** Human-readable reason instead of raw exception text. */
+    private fun friendlyError(e: Throwable): String = when (e) {
+        is java.net.UnknownHostException -> "No internet connection"
+        is java.net.SocketTimeoutException -> "The server took too long to respond"
+        is javax.net.ssl.SSLException -> "Secure connection failed"
+        is java.net.ConnectException -> "Could not reach the server"
+        else -> {
+            val m = e.message.orEmpty()
+            when {
+                m.startsWith("HTTP 401") || m.startsWith("HTTP 403") ->
+                    "$m — the link expired or needs a fresh sign-in; re-open it from Muse"
+                m.startsWith("HTTP 404") || m.startsWith("HTTP 410") -> "$m — the file is no longer available"
+                m.contains("ENOSPC", ignoreCase = true) || m.contains("No space left", ignoreCase = true) ->
+                    "Not enough free storage on this phone"
+                m.isBlank() -> e.javaClass.simpleName
+                else -> m
+            }
+        }
+    }
+
+    /** Up to 3 attempts with back-off for network hiccups and 5xx answers; 4xx answers are returned immediately. */
+    private fun executeWithRetry(request: Request): okhttp3.Response {
+        var attempt = 0
+        var last: IOException? = null
+        while (attempt < 3) {
+            try {
+                val response = http.newCall(request).execute()
+                if (response.code in 500..599 && attempt < 2) {
+                    response.close()
+                    throw IOException("HTTP ${response.code}")
+                }
+                return response
+            } catch (e: IOException) {
+                last = e
+                attempt++
+                if (attempt < 3 && !closed) Thread.sleep(700L * attempt)
+            }
+        }
+        throw last ?: IOException("Network error")
+    }
+
+    private fun recordSaved(session: DownloadSession) {
+        val uri: String = when {
+            session.mediaUri != null -> session.mediaUri.toString()
+            session.legacyFile != null -> runCatching {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", session.legacyFile).toString()
+            }.getOrNull().orEmpty()
+            else -> ""
+        }
+        callbacks.onDownloadSaved(session.fileName, session.mimeType, uri, session.written)
+    }
+
     private fun createOutputTarget(id: String, rawName: String, rawMime: String, totalBytes: Long): DownloadSession {
+        if (totalBytes > 0) {
+            val free = runCatching {
+                android.os.StatFs(Environment.getExternalStorageDirectory().path).availableBytes
+            }.getOrDefault(Long.MAX_VALUE)
+            if (free < totalBytes + 32L * 1024L * 1024L) {
+                val fmt = { b: Long -> android.text.format.Formatter.formatShortFileSize(context, b) }
+                throw IllegalStateException("Not enough free storage (needs ${fmt(totalBytes)}, ${fmt(free)} free)")
+            }
+        }
         val safeMime = rawMime.substringBefore(';').trim().ifBlank { "application/octet-stream" }
         val safeName = MuseWebHardening.sanitizeFileName(rawName, safeMime)
 
