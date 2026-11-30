@@ -276,7 +276,7 @@ class MuseHardcoreBridge(
     }
 
     private fun createOutputTarget(fileName: String, mimeType: String): ActiveDownload {
-        val safeName = fileName.replace(Regex("[\\/:*?"<>|]"), "_").ifBlank { "Muse_Export_${System.currentTimeMillis()}" }
+        val safeName = fileName.replace(Regex("""[\/:*?"<>|]"""), "_").ifBlank { "Muse_Export_${System.currentTimeMillis()}" }
         val safeMime = mimeType.substringBefore(';').trim().ifBlank { "application/octet-stream" }
 
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
