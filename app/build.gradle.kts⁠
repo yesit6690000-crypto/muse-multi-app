@@ -3,25 +3,25 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val rawAppNum = (project.findProperty("appNum") as String?)?.trim().orEmpty()
-val appNum = rawAppNum.replace(Regex("[^A-Za-z0-9]"), "").ifEmpty { "5" }
-
 android {
-    namespace = "com.custom.multimuse"
-    compileSdk = 35
+    namespace = "com.muse.multi"
+    compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.custom.multimuse.m$appNum"
-        minSdk = 24
-        targetSdk = 35
-        versionCode = 9
-        versionName = "8.0"
-        manifestPlaceholders["appName"] = "Muse $appNum"
+        applicationId = "com.muse.multi"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 1
+        versionName = "2.0"
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
     }
 
@@ -36,8 +36,10 @@ android {
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("androidx.activity:activity-ktx:1.9.3")
+    implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.webkit:webkit:1.12.1")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 }
