@@ -3,7 +3,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val rawAppNum = (project.findProperty("appNum") as String?)?.trim().orEmpty()
+val rawAppNum = ((project.findProperty("appNum") ?: project.findProperty("app_number") ?: System.getenv("APP_NUMBER")) as String?)?.trim().orEmpty()
 val appNum = rawAppNum.replace(Regex("[^A-Za-z0-9]"), "").ifEmpty { "5" }
 
 android {
@@ -17,6 +17,7 @@ android {
         versionCode = 10
         versionName = "8.2"
         manifestPlaceholders["appName"] = "Muse $appNum"
+        resValue("string", "muse_app_label", "Muse $appNum")
     }
 
     buildTypes {

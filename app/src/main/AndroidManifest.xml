@@ -51,7 +51,7 @@
         android:supportsRtl="true"
         android:enableOnBackInvokedCallback="true"
         android:icon="@drawable/app_logo"
-        android:label="${appName}"
+        android:label="@string/muse_app_label"
         android:theme="@style/Theme.AppCompat.DayNight.NoActionBar"
         android:usesCleartextTraffic="true"
         tools:targetApi="35">
