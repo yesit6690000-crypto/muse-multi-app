@@ -1,11 +1,11 @@
 #!/data/data/com.termux/files/usr/bin/bash
 set -euo pipefail
 
-# Muse Multi-Account v10.0 Pro — Zero-Friction Termux + GitHub Auto-Deployer
+# Muse Multi-Account v11.0 Pro — Zero-Friction Termux + GitHub Auto-Deployer
 #
 # Usage:
 #   bash termux_deploy.sh                                    # auto-find bundle & push to main
-#   bash termux_deploy.sh --bundle ~/storage/downloads/muse-multi-app-merged-v10-pro.json
+#   bash termux_deploy.sh --bundle ~/storage/downloads/muse-multi-app-merged-v11-pro.json
 #   bash termux_deploy.sh --repo https://github.com/USER/REPO.git --batch 4,5,6 --watch
 #   bash termux_deploy.sh --dry-run                          # preview changes without pushing
 
@@ -56,7 +56,7 @@ if [ ! -d "/storage/emulated/0/Download" ] && [ ! -d "${HOME}/storage/downloads"
   sleep 2
 fi
 
-echo "=== [3/7] Locating Muse v10 Pro bundle ==="
+echo "=== [3/7] Locating Muse v11 Pro bundle ==="
 BUNDLE_SRC=""
 if [ -n "$BUNDLE_ARG" ]; then
   if [ ! -f "$BUNDLE_ARG" ]; then
@@ -66,8 +66,8 @@ if [ -n "$BUNDLE_ARG" ]; then
   BUNDLE_SRC="$BUNDLE_ARG"
 else
   SEARCH_NAMES=(
-    "muse-multi-app-merged-v10-pro.json"
-    "muse-multi-app-merged-v10.json"
+    "muse-multi-app-merged-v11-pro.json"
+    "muse-multi-app-merged-v11.json"
   )
   SEARCH_DIRS=(
     "."
@@ -90,7 +90,7 @@ else
 fi
 
 if [ -z "$BUNDLE_SRC" ]; then
-  echo "ERROR: Could not find muse-multi-app-merged-v10-pro.json in Download/ or Telegram/." >&2
+  echo "ERROR: Could not find muse-multi-app-merged-v11-pro.json in Download/ or Telegram/." >&2
   echo "Tip: Pass explicit path with: bash termux_deploy.sh --bundle /path/to/bundle.json" >&2
   exit 1
 fi
@@ -170,7 +170,7 @@ for root, dirs, files in os.walk(".", topdown=False):
 PY
 fi
 
-echo "=== [6/7] Applying Muse v10 Pro bundle ==="
+echo "=== [6/7] Applying Muse v11 Pro bundle ==="
 TMP_BUNDLE="${REPO_DIR}/.tmp_apply_bundle.json"
 cp -f "${BUNDLE_SRC}" "${TMP_BUNDLE}"
 trap 'rm -f "${TMP_BUNDLE}"' EXIT
@@ -203,9 +203,9 @@ python3 muse_ci_doctor.py --local-only --strict
 git add -A
 if git diff --cached --quiet; then
   echo "No file changes detected — creating empty commit to trigger fresh CI build..."
-  git commit --allow-empty -m "Trigger Muse v10.0 Pro CI build"
+  git commit --allow-empty -m "Trigger Muse v11.0 Pro CI build"
 else
-  git commit -m "Deploy Muse Multi-Account v10.0 Pro"
+  git commit -m "Deploy Muse Multi-Account v11.0 Pro"
 fi
 
 git push -u origin main

@@ -3,9 +3,9 @@
 apply_muse_bundle.py — safely unpack a Muse JSON bundle into a project folder.
 
 Usage:
-    python3 apply_muse_bundle.py muse-multi-app-merged-v9.json            # apply to current folder
-    python3 apply_muse_bundle.py muse-multi-app-merged-v9.json ./MyApp    # apply to another folder
-    python3 apply_muse_bundle.py muse-multi-app-merged-v9.json --dry-run  # show what would change
+    python3 apply_muse_bundle.py muse-multi-app-merged-v11-pro.json            # apply to current folder
+    python3 apply_muse_bundle.py muse-multi-app-merged-v11-pro.json ./MyApp    # apply to another folder
+    python3 apply_muse_bundle.py muse-multi-app-merged-v11-pro.json --dry-run  # show what would change
 
 Safety:
   * refuses absolute paths and ".." traversal

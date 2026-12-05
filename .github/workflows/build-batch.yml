@@ -1,4 +1,4 @@
-name: Build Multiple Muse APKs (v10 Pro Batch Matrix)
+name: Build Multiple Muse APKs (v11 Pro Batch Matrix)
 
 on:
   workflow_dispatch:
@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-muse-v10-batch-${{ github.ref }}-${{ github.event.inputs.app_numbers || '4,5,6' }}-${{ github.event.inputs.build_variant || 'debug' }}
+  group: build-muse-v11-batch-${{ github.ref }}-${{ github.event.inputs.app_numbers || '4,5,6' }}-${{ github.event.inputs.build_variant || 'debug' }}
   cancel-in-progress: true
 
 jobs:
@@ -136,7 +136,7 @@ jobs:
           mkdir -p dist
           if [ "$VARIANT" = "release" ]; then
             UNSIGNED="app/build/outputs/apk/release/app-release-unsigned.apk"
-            OUT_APK="dist/Muse-${{ matrix.app_num }}-v10-release.apk"
+            OUT_APK="dist/Muse-${{ matrix.app_num }}-v11-release.apk"
             if [ -n "$MUSE_KEYSTORE_B64" ] && [ -n "$MUSE_KEYSTORE_PASS" ] && [ -n "$MUSE_KEY_ALIAS" ]; then
               SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
               BT_DIR="$(ls -d "$SDK_DIR"/build-tools/* | sort -V | tail -n 1)"
@@ -157,7 +157,7 @@ jobs:
               SIGN_STATE="Release (Unsigned)"
             fi
           else
-            OUT_APK="dist/Muse-${{ matrix.app_num }}-v10.apk"
+            OUT_APK="dist/Muse-${{ matrix.app_num }}-v11.apk"
             cp app/build/outputs/apk/debug/app-debug.apk "$OUT_APK"
             SIGN_STATE="Debug (Auto-Signed)"
           fi
@@ -170,10 +170,10 @@ jobs:
           echo "size_mb=$SIZE_MB" >> "$GITHUB_OUTPUT"
           echo "sign_state=$SIGN_STATE" >> "$GITHUB_OUTPUT"
 
-      - name: Upload Muse-${{ matrix.app_num }}-v10-APK
+      - name: Upload Muse-${{ matrix.app_num }}-v11-APK
         uses: actions/upload-artifact@v4
         with:
-          name: Muse-${{ matrix.app_num }}-v10-APK
+          name: Muse-${{ matrix.app_num }}-v11-APK
           path: |
             dist/${{ steps.pkg.outputs.apk_file }}
             dist/${{ steps.pkg.outputs.apk_file }}.sha256
@@ -194,11 +194,11 @@ jobs:
       - name: Write Build Summary
         run: |
           {
-            echo "### Muse ${{ matrix.app_num }} (v10.0) Built Successfully"
+            echo "### Muse ${{ matrix.app_num }} (v11.0) Built Successfully"
             echo ""
             echo "| Field | Value |"
             echo "|---|---|"
-            echo "| Artifact | \`Muse-${{ matrix.app_num }}-v10-APK\` |"
+            echo "| Artifact | \`Muse-${{ matrix.app_num }}-v11-APK\` |"
             echo "| File | \`${{ steps.pkg.outputs.apk_file }}\` |"
             echo "| Package ID | \`com.custom.multimuse.m${{ matrix.app_num }}\` |"
             echo "| App Label | \`Muse ${{ matrix.app_num }}\` |"

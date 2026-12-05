@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-muse_ci_doctor.py — Senior-Grade Pre-Flight Static Analyzer & GitHub Actions Monitor for Muse v10 Pro.
+muse_ci_doctor.py — Senior-Grade Pre-Flight Static Analyzer & GitHub Actions Monitor for Muse v11 Pro.
 
 Usage:
     python3 muse_ci_doctor.py                    # local checks + latest GitHub Actions runs
@@ -50,12 +50,27 @@ V10_SYMBOL_INVARIANTS = {
         "recoverTab",
         "TRIM_MEMORY_RUNNING_CRITICAL",
         "onDownloadSaved",
+        "softHealSlot",
+        "cleanReloadSlotKeepingDraft",
+        "onHealthTelemetry",
     ],
     "app/src/main/kotlin/com/custom/multimuse/bridge/MuseHardcoreBridge.kt": [
         "executeWithRetry",
         "friendlyError",
         "onDownloadSaved",
         "StatFs",
+        "reportHealthState",
+    ],
+    "app/src/main/kotlin/com/custom/multimuse/web/MuseJsPayloads.kt": [
+        "__museSoftWake",
+        "__museBackupDraft",
+        "__museRefreshLayoutFix",
+        "data-muse-split-fixed",
+    ],
+    "app/src/main/kotlin/com/custom/multimuse/service/MuseKeepAliveService.kt": [
+        "ACTION_RECONNECT",
+        "updateStatus",
+        "postTimeoutAlert",
     ],
 }
 
@@ -185,7 +200,7 @@ def check_local(strict: bool = False) -> bool:
     fails = []
     warns = []
 
-    print("=== Muse v10 Pro — Local Repository Static Analysis ===")
+    print("=== Muse v11 Pro — Local Repository Static Analysis ===")
 
     # 1. Required files
     for rel in REQUIRED_CORE_FILES:
@@ -270,8 +285,8 @@ def check_local(strict: bool = False) -> bool:
         gradle = read_text("app/build.gradle.kts")
         if 'android:label="${appName}"' in manifest and 'manifestPlaceholders["appName"]' not in gradle:
             fails.append("AndroidManifest uses ${appName} but app/build.gradle.kts lacks manifestPlaceholders['appName']")
-        if 'versionName = "10.0"' not in gradle:
-            warns.append("app/build.gradle.kts versionName is not 10.0")
+        if 'versionName = "11.0"' not in gradle:
+            warns.append("app/build.gradle.kts versionName is not 11.0")
         if "MuseKeepAliveService" in manifest and not os.path.isfile(
             "app/src/main/kotlin/com/custom/multimuse/service/MuseKeepAliveService.kt"
         ):
@@ -292,7 +307,7 @@ def check_local(strict: bool = False) -> bool:
 
     if not fails and (not strict or not warns):
         print(
-            f"[OK] All {len(REQUIRED_CORE_FILES)} core v10 files, XML configs, Kotlin syntax/symbols, "
+            f"[OK] All {len(REQUIRED_CORE_FILES)} core v11 files, XML configs, Kotlin syntax/symbols, "
             "and repo hygiene passed."
         )
         return True
@@ -338,7 +353,7 @@ def resolve_github_token() -> str | None:
 def gh_get_json(url: str, token: str | None):
     hdr = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "muse-ci-doctor-v10-pro",
+        "User-Agent": "muse-ci-doctor-v11-pro",
     }
     if token:
         hdr["Authorization"] = f"Bearer {token}"
@@ -417,7 +432,7 @@ def inspect_annotations(base: str, head_sha: str, token: str | None) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Muse v10 Pro Pre-Flight Validator & CI Monitor")
+    ap = argparse.ArgumentParser(description="Muse v11 Pro Pre-Flight Validator & CI Monitor")
     ap.add_argument("--local-only", action="store_true", help="Run local repository checks only")
     ap.add_argument("--strict", action="store_true", help="Treat warnings as failures")
     ap.add_argument("--watch", action="store_true", help="Poll latest GitHub Actions run until finished")

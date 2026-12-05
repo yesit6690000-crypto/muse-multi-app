@@ -75,13 +75,13 @@ jobs:
         run: gradle assembleDebug -PappNum="${APP_NUM}" --no-daemon --stacktrace
 
       - name: Name the APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk "Muse-${APP_NUM}-v10.apk"
+        run: cp app/build/outputs/apk/debug/app-debug.apk "Muse-${APP_NUM}-v11.apk"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: Muse-${{ env.APP_NUM }}-v10-APK
-          path: Muse-${{ env.APP_NUM }}-v10.apk
+          name: Muse-${{ env.APP_NUM }}-v11-APK
+          path: Muse-${{ env.APP_NUM }}-v11.apk
           if-no-files-found: error
           retention-days: 30
 

@@ -1,4 +1,4 @@
-# Muse Multi-Account v10.0
+# Muse Multi-Account v11.0 Pro
 
 Merged project: the multi-app builder (v8.1) + the Hardcore Fix Pack (v2.0), re-engineered as one codebase.
 
@@ -8,7 +8,7 @@ Merged project: the multi-app builder (v8.1) + the Hardcore Fix Pack (v2.0), re-
 * Local: `gradle assembleDebug -PappNum=5`
 
 ## Apply the bundle to an existing repo
-`python3 apply_muse_bundle.py muse-multi-app-merged-v9.json` (add `--dry-run` first if you like).
+`python3 apply_muse_bundle.py muse-multi-app-merged-v11-pro.json` (add `--dry-run` first if you like).
 It backs up anything it overwrites and moves the old `com/muse/multi` fix-pack folder out of the way.
 
 ## What is new in v9
@@ -33,3 +33,13 @@ All toggles live in the tools menu (🔋 Background engine, 🔔 Muse alerts, �
 | Memory | With the engine ON, background tabs are only dropped when Android reports critical memory |
 | Downloads | Free-space check, integrity check, 3 retries, plain-language error messages, history recorded |
 | CI | Build reports are uploaded automatically when a build fails |
+
+## New in v11.0 Pro (Production Stability & Mobile UX Overhaul)
+| Area | Behaviour |
+|---|---|
+| ⚡ Self-Healing Transport | Tracks live WebSockets & fetches; closes zombie sockets and fires a controlled wake pulse on foreground resume, WiFi/4G handoff, or 1-tap **Heal / Reconnect** |
+| 🤖 Stuck-State Watchdog | Auto-detects `"Still sending"` stalls, `"Couldn't refresh scheduled tasks"` (auto-clicks retry), and `"Sorry, I ran into a problem"` without forcing DOM reflows |
+| 📝 Draft Vault | Automatically saves unsent prompts in `sessionStorage` before any clean reload and restores them |
+| 📐 Mobile Split-Pane Fix | Fixes crushed 2-column task drawers (e.g. Wave delivery panel) with smooth horizontal snap-scroll + floating **⇄ Detail / Steps** button |
+| 🔋 Live Telemetry Engine | Ongoing notification displays live WS / active task / stall state, adds a **Reconnect** action, syncs **Stop** cleanly, and alerts on Android 15 FGS timeout |
+| 🚀 Zero-Reflow Perf Fix | Removes the per-mutation `document.body.innerText` reflow storm during fast AI streaming |

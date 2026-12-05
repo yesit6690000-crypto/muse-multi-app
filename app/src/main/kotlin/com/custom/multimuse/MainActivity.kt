@@ -570,12 +570,28 @@ class MainActivity : AppCompatActivity() {
     private var signupBlockedSlot = -1
     private var awaitingExternalSignupSlot = -1
 
-    // ----- v9: background engine, bridge & core-script state -----
+    // ----- v9/v11: background engine, bridge, transport telemetry & healing state -----
     private val slotBridges = mutableMapOf<Int, MuseHardcoreBridge>()
     private val slotNonces = mutableMapOf<Int, String>()
     private val slotCoreScripts = mutableMapOf<Int, String>()
     private val slotScriptHandlers = mutableMapOf<Int, MutableList<ScriptHandler>>()
     @Volatile private var activityVisible = false
+
+    private data class SlotHealth(
+        val state: String = "OK",
+        val openWs: Int = 0,
+        val activeTasks: Int = 0,
+        val stuckSendSec: Int = 0,
+        val fetchErrors: Int = 0,
+        val detail: String = "",
+        val updatedAt: Long = SystemClock.elapsedRealtime()
+    )
+    private val slotHealthMap = mutableMapOf<Int, SlotHealth>()
+    private var lastNetworkHandle: Long? = null
+    private var lastHealAtMs: Long = 0L
+    private var lastHealReason: String = "none"
+    private var totalHeals: Int = 0
+    private var lastStatusStripHealTapMs: Long = 0L
 
     // ----- activity result launchers -----
     private val fileChooserLauncher =
@@ -944,7 +960,23 @@ class MainActivity : AppCompatActivity() {
         switchAccount(activeSlot, forceNewLoad = false)
         if (savedInstanceState == null) handleIncomingIntent(intent)
         showWelcomeIfNeeded()
+        MuseKeepAliveService.onReconnectRequested = {
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    softHealAllWebViews("notif-reconnect", forceWsReset = true)
+                }
+            }
+        }
+        MuseKeepAliveService.onStoppedByUser = {
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    applyCoreConfigLive()
+                    toast("Background engine stopped")
+                }
+            }
+        }
         startBackgroundEngineIfEnabled()
+        updateServiceTelemetryNotification(force = true)
         mainHandler.postDelayed({ requestRuntimePermissionsOnce() }, 2500)
 
         // ---------- Listeners ----------
@@ -2129,15 +2161,27 @@ class MainActivity : AppCompatActivity() {
             val accent = slotColor(id)
             val loggedIn = hasSession(id)
             holder.badge.visibility = if (isSlotDesktop(id)) View.VISIBLE else View.GONE
+            val h = slotHealthMap[id]
+            val degraded = h != null && h.state in setOf("STUCK_SEND", "TASKS_FAILED", "STALE", "RESPONSE_ERROR")
+            val working = h != null && h.activeTasks > 0
             if (id == slot) {
                 holder.root.background = gradientPill(darker(accent, 0.50f), darker(accent, 0.78f), accent, 17, 1)
                 holder.label.setTextColor(Color.WHITE)
-                holder.dot.background = circleDrawable(if (loggedIn) "#34D399" else "#FFFFFF")
+                holder.dot.background = circleDrawable(
+                    when {
+                        degraded -> "#F59E0B"
+                        working -> "#22D3EE"
+                        loggedIn -> "#34D399"
+                        else -> "#FFFFFF"
+                    }
+                )
             } else {
                 holder.root.background = strokedPill("#13131A", "#272732", 17, 1)
                 holder.label.setTextColor(Color.parseColor("#8B8B98"))
                 holder.dot.background = circleDrawable(
                     when {
+                        degraded -> "#F59E0B"
+                        working -> "#22D3EE"
                         loggedIn -> "#34D399"
                         webViews.containsKey(id) -> accent
                         else -> "#4A4A58"
@@ -2442,6 +2486,10 @@ class MainActivity : AppCompatActivity() {
         acts += Act("▶", "Move right") { moveAccount(slot, 1) }
         acts += Act("🛡", "Muse-only lock", active = museOnly()) { toggleMuseOnly() }
         acts += Act("🪪", "Chrome Clean UA", active = genuineIdentity()) { toggleGenuineIdentity() }
+        acts += Act("⚡", "Heal / Reconnect") { softHealSlot(slot, "tools-menu", forceWsReset = true, notifyUser = true) }
+        acts += Act("🔄", "Clean reload") { cleanReloadSlotKeepingDraft(slot) }
+        acts += Act("📐", "Mobile layout fix", active = mobileLayoutFixEnabled()) { toggleMobileLayoutFix() }
+        acts += Act("🤖", "Auto-heal stuck", active = autoHealEnabled()) { toggleAutoHeal() }
         acts += Act("🔋", "Background engine", active = keepAliveEnabled()) { toggleKeepAlive() }
         acts += Act("🔔", "Muse alerts", active = nativeNotificationsEnabled()) { toggleNativeNotifications() }
         acts += Act("↵", "Enter = newline", active = enterNewlineEnabled()) { toggleEnterNewline() }
@@ -3078,6 +3126,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun discardWebView(slot: Int) {
         slotLoading.remove(slot)
+        slotHealthMap.remove(slot)
         slotBridges.remove(slot)?.shutdown()
         slotScriptHandlers.remove(slot)?.forEach { runCatching { it.remove() } }
         slotCoreScripts.remove(slot)
@@ -3456,12 +3505,20 @@ class MainActivity : AppCompatActivity() {
                                 return origToDataURL.apply(this, arguments);
                             };
 
+                            // v11 perf fix: only scan auth/signup pages, debounced, using zero-reflow textContent
                             var notified = false;
+                            var scanTimer = null;
+                            function isAuthRoute() {
+                                var h = (location.hostname || '').toLowerCase();
+                                var p = (location.pathname || '').toLowerCase();
+                                return h.indexOf('auth.') === 0 || h.indexOf('meta.com') !== -1 ||
+                                       p.indexOf('signup') !== -1 || p.indexOf('register') !== -1 || p.indexOf('auth') !== -1;
+                            }
                             function scanForBlock() {
-                                if (notified) return;
+                                if (notified || !isAuthRoute()) return;
                                 var body = document.body;
                                 if (!body) return;
-                                var t = (body.innerText || '').toLowerCase();
+                                var t = (body.textContent || '').toLowerCase();
                                 if (t.indexOf("can't create a new account at the moment") !== -1 ||
                                     t.indexOf("cannot create a new account at the moment") !== -1) {
                                     notified = true;
@@ -3470,9 +3527,16 @@ class MainActivity : AppCompatActivity() {
                                     }
                                 }
                             }
-                            var obs = new MutationObserver(function() { scanForBlock(); });
-                            obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
-                            setInterval(scanForBlock, 1500);
+                            function scheduleScan() {
+                                if (notified || scanTimer || !isAuthRoute()) return;
+                                scanTimer = setTimeout(function() {
+                                    scanTimer = null;
+                                    scanForBlock();
+                                }, 1200);
+                            }
+                            var obs = new MutationObserver(scheduleScan);
+                            obs.observe(document.documentElement, { childList: true, subtree: true });
+                            setInterval(scanForBlock, 4000);
                         } catch (e) {}
                     })();
                 """.trimIndent()
@@ -3774,13 +3838,31 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun activeSlotNeedsHeal(): SlotHealth? {
+        val h = slotHealthMap[activeSlot] ?: return null
+        return if (h.state in setOf("STUCK_SEND", "TASKS_FAILED", "STALE", "RESPONSE_ERROR")) h else null
+    }
+
     private fun refreshStatusStrip() {
         if (!::statusStrip.isInitialized) return
+        val badHealth = activeSlotNeedsHeal()
         when {
             !isOnline -> {
-                statusStrip.text = "📡  No internet — pages retry automatically when you're back"
+                statusStrip.text = "📡  No internet — pages & sockets heal automatically when back"
                 statusStrip.setTextColor(Color.parseColor("#FECACA"))
                 statusStrip.setBackgroundColor(Color.parseColor("#3B1216"))
+                statusStrip.visibility = View.VISIBLE
+            }
+            badHealth != null -> {
+                val msg = when (badHealth.state) {
+                    "STUCK_SEND" -> "⚡  Message stuck sending (${badHealth.stuckSendSec}s) — tap to Heal & Reconnect"
+                    "TASKS_FAILED" -> "⚡  Scheduled tasks stalled — tap to Reconnect & Refresh"
+                    "RESPONSE_ERROR" -> "⚡  Muse hit a response error — tap to Soft-Heal session"
+                    else -> "⚡  Connection stalled (${badHealth.detail.ifBlank { "stale socket" }}) — tap to Reconnect"
+                }
+                statusStrip.text = msg
+                statusStrip.setTextColor(Color.parseColor("#FDE68A"))
+                statusStrip.setBackgroundColor(Color.parseColor("#33260A"))
                 statusStrip.visibility = View.VISIBLE
             }
             signupBlockedSlot == activeSlot -> {
@@ -3863,20 +3945,36 @@ class MainActivity : AppCompatActivity() {
             else cm.getNetworkCapabilities(net)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != false
         }.getOrDefault(true)
 
+        lastNetworkHandle = runCatching { cm.activeNetwork?.networkHandle }.getOrNull()
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 mainHandler.post {
                     val wasOffline = !isOnline
+                    val newHandle = runCatching { network.networkHandle }.getOrNull()
+                    val switched = lastNetworkHandle != null && newHandle != null && lastNetworkHandle != newHandle
+                    lastNetworkHandle = newHandle
                     isOnline = true
                     refreshStatusStrip()
-                    if (wasOffline) retryFailedPages()
+                    if (wasOffline) {
+                        retryFailedPages()
+                        mainHandler.postDelayed({ softHealAllWebViews("back-online", forceWsReset = true) }, 1200)
+                    } else if (switched) {
+                        mainHandler.postDelayed({ softHealAllWebViews("network-switch", forceWsReset = true) }, 1200)
+                    }
+                    updateServiceTelemetryNotification(force = true)
                 }
             }
 
             override fun onLost(network: Network) {
                 mainHandler.post {
-                    isOnline = false
+                    val stillOnline = runCatching {
+                        val active = cm.activeNetwork
+                        active != null && active != network &&
+                            cm.getNetworkCapabilities(active)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                    }.getOrDefault(false)
+                    isOnline = stillOnline
                     refreshStatusStrip()
+                    updateServiceTelemetryNotification(force = true)
                 }
             }
         }
@@ -4068,6 +4166,10 @@ class MainActivity : AppCompatActivity() {
         }
         items += PaletteItem("🧭", "Meta Sign-Up Assistant", "Fix account creation blocks & Brave/Via handoff") { showMetaSignupAssistant() }
         items += PaletteItem("🩺", "Health Center", "Diagnostics, crash log, repair") { showHealthCenter() }
+        items += PaletteItem("⚡", "Heal / Reconnect Muse", "Reset zombie WebSockets & retry scheduled tasks (keeps draft)") { softHealSlot(slot, "palette", forceWsReset = true, notifyUser = true) }
+        items += PaletteItem("🔄", "Clean reload (keep draft)", "Back up typed prompt and cleanly reload current account") { cleanReloadSlotKeepingDraft(slot) }
+        items += PaletteItem("📐", "Mobile split-pane fix", if (mobileLayoutFixEnabled()) "Currently ON — fixes crushed task detail panes" else "Currently OFF") { toggleMobileLayoutFix() }
+        items += PaletteItem("🤖", "Auto-heal stuck messages", if (autoHealEnabled()) "Currently ON — recovers Still sending & failed tasks" else "Currently OFF") { toggleAutoHeal() }
         items += PaletteItem("🔋", "Background engine", if (keepAliveEnabled()) "Currently ON — keeps Muse alive" else "Currently OFF") { toggleKeepAlive() }
         items += PaletteItem("🔔", "Muse alerts", if (nativeNotificationsEnabled()) "Currently ON" else "Currently OFF") { toggleNativeNotifications() }
         items += PaletteItem("↵", "Enter = newline", if (enterNewlineEnabled()) "Currently ON — Send button submits" else "Currently OFF") { toggleEnterNewline() }
@@ -4158,6 +4260,12 @@ class MainActivity : AppCompatActivity() {
         sb.append("Background engine: ${if (!keepAliveEnabled()) "off" else if (MuseKeepAliveService.isRunning) "ON (service running)" else "ON (service NOT running)"} • Battery: ${if (isIgnoringBatteryOptimizations()) "unrestricted" else "optimized (may freeze)"}\n")
         sb.append("Storage free: ${runCatching { android.text.format.Formatter.formatShortFileSize(this, android.os.StatFs(Environment.getExternalStorageDirectory().path).availableBytes) }.getOrDefault("?")} • Downloads saved: ${readDownloads().size} • Script injection: ${if (docStartSupported) "document-start" else "fallback"}\n")
         sb.append("Notifications: ${if (NotificationManagerCompat.from(this).areNotificationsEnabled()) "allowed" else "BLOCKED"} • Muse alerts: ${if (nativeNotificationsEnabled()) "on" else "off"} • Enter=newline: ${if (enterNewlineEnabled()) "on" else "off"}\n")
+        val hNow = slotHealthMap[activeSlot]
+        val totalWs = slotHealthMap.values.sumOf { it.openWs }
+        val totalTasks = slotHealthMap.values.sumOf { it.activeTasks }
+        val totalErrs = slotHealthMap.values.sumOf { it.fetchErrors }
+        sb.append("Transport (v11): state=${hNow?.state ?: "OK"} • WS open=$totalWs • active tasks=$totalTasks • fetch errs=$totalErrs\n")
+        sb.append("Self-heal: auto=${if (autoHealEnabled()) "ON" else "off"} • heals=$totalHeals (last: $lastHealReason) • Mobile layout fix=${if (mobileLayoutFixEnabled()) "ON" else "off"}\n")
 
         val crashes = CrashGuard.crashes(prefs)
         sb.append("\nFatal crashes logged: ${crashes.size}\n")
@@ -4395,6 +4503,16 @@ class MainActivity : AppCompatActivity() {
     private fun onStatusStripTap() {
         when {
             !isOnline -> showHealthCenter()
+            activeSlotNeedsHeal() != null -> {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastStatusStripHealTapMs < 15_000L) {
+                    lastStatusStripHealTapMs = 0L
+                    cleanReloadSlotKeepingDraft(activeSlot)
+                } else {
+                    lastStatusStripHealTapMs = now
+                    softHealSlot(activeSlot, "status-strip", forceWsReset = true, notifyUser = true)
+                }
+            }
             signupBlockedSlot == activeSlot -> showMetaSignupAssistant()
             loginOfferSlot == activeSlot -> autofillLogin(activeSlot)
             else -> showHealthCenter()
@@ -4441,6 +4559,7 @@ class MainActivity : AppCompatActivity() {
         val slot = activeSlot
         val savedNow = isBookmarked(webViews[slot]?.url)
         val acts = mutableListOf<Act>()
+        acts += Act("⚡", "Heal / Reconnect") { softHealSlot(slot, "quick-menu", forceWsReset = true, notifyUser = true) }
         acts += Act("🔑", "Fill login / 2FA") { autofillLogin(slot) }
         acts += Act("🧭", "Sign-Up Helper") { showMetaSignupAssistant() }
         acts += Act("🎬", "Video tools") { showVideoTools() }
@@ -4522,8 +4641,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showWelcomeIfNeeded() {
-        if (prefs.getBoolean("welcome_v10", false)) return
-        prefs.edit().putBoolean("welcome_v10", true).apply()
+        if (prefs.getBoolean("welcome_v11", false)) return
+        prefs.edit().putBoolean("welcome_v11", true).apply()
         mainHandler.postDelayed({ if (!isFinishing && !needsUnlock) showWelcomeStep(0) }, 700)
     }
 
@@ -4537,8 +4656,8 @@ class MainActivity : AppCompatActivity() {
                 "v8.1 spoofs Chrome Client Hints (Sec-CH-UA) and watches for Meta's sign-up block modal. If Meta rate-limits your IP, rotate VPN/Airplane mode or create in Brave / Via and sign in here.",
             "🎬  Built for video & safety" to
                 "Fullscreen rotates to landscape and keeps the screen awake. Use ⌘ in the top bar for instant search across accounts, 2FA codes, history and saved pages.",
-            "🔋  Background engine, alerts & big files" to
-                "v9 keeps Muse running when you leave the app, alerts you when a task finishes, streams 1 GB+ uploads, saves blob / signed downloads (Bangla file names too) and makes keyboard Enter a new line. New in v10: 🛠 Setup check fixes every background setting in one tap, and 📥 Downloads lets you open, share or delete saved files. Find both in the tools menu."
+            "⚡  Self-healing sockets, mobile split-pane fix & live engine (v11)" to
+                "v11 automatically detects zombie WebSockets, 'Still sending' stalls, and failed scheduled-tasks refreshes—healing them on resume, WiFi/4G handoff, or via 1-tap ⚡ Heal / Reconnect (also in your notification shade!). Crushed task drawers now swipe smoothly with a ⇄ Detail / Steps toggle."
         )
         val (title, message) = pages[step]
         val last = step == pages.lastIndex
@@ -4569,6 +4688,22 @@ class MainActivity : AppCompatActivity() {
     private fun keepAliveEnabled(): Boolean = prefs.getBoolean("keep_alive", true)
     private fun enterNewlineEnabled(): Boolean = prefs.getBoolean("enter_newline", true)
     private fun nativeNotificationsEnabled(): Boolean = prefs.getBoolean("native_notifications", true)
+    private fun mobileLayoutFixEnabled(): Boolean = prefs.getBoolean("mobile_layout_fix", true)
+    private fun autoHealEnabled(): Boolean = prefs.getBoolean("auto_heal_enabled", true)
+
+    private fun toggleMobileLayoutFix() {
+        val next = !mobileLayoutFixEnabled()
+        prefs.edit().putBoolean("mobile_layout_fix", next).apply()
+        applyCoreConfigLive()
+        toast(if (next) "Mobile split-pane & drawer fix ON" else "Mobile layout fix OFF")
+    }
+
+    private fun toggleAutoHeal() {
+        val next = !autoHealEnabled()
+        prefs.edit().putBoolean("auto_heal_enabled", next).apply()
+        applyCoreConfigLive()
+        toast(if (next) "Auto-heal for stuck sends & tasks ON" else "Auto-heal OFF (manual Heal still available)")
+    }
 
     private val docStartSupported: Boolean by lazy {
         runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) }.getOrDefault(false)
@@ -4682,17 +4817,20 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
-    private fun coreConfig(): MuseJsPayloads.Config = MuseJsPayloads.Config(
+    private fun coreConfig(slot: Int = activeSlot): MuseJsPayloads.Config = MuseJsPayloads.Config(
         keepAliveSpoof = keepAliveEnabled(),
         enterNewline = enterNewlineEnabled(),
-        notifications = nativeNotificationsEnabled()
+        notifications = nativeNotificationsEnabled(),
+        layoutFix = mobileLayoutFixEnabled(),
+        autoHeal = autoHealEnabled(),
+        isDesktop = isSlotDesktop(slot)
     )
 
     /** (Re)registers the document-start core script for a slot so future navigations use the current settings. */
     private fun installCoreScripts(wv: WebView, slot: Int) {
         slotScriptHandlers.remove(slot)?.forEach { runCatching { it.remove() } }
         val nonce = slotNonces[slot] ?: return
-        val script = MuseJsPayloads.buildCoreScript(slot, getSlotName(slot), nonce, coreConfig())
+        val script = MuseJsPayloads.buildCoreScript(slot, getSlotName(slot), nonce, coreConfig(slot))
         slotCoreScripts[slot] = script
         if (!docStartSupported) return
         try {
@@ -4712,15 +4850,83 @@ class MainActivity : AppCompatActivity() {
         val keep = keepAliveEnabled()
         val enter = enterNewlineEnabled()
         val alerts = nativeNotificationsEnabled()
+        val layoutFix = mobileLayoutFixEnabled()
+        val autoHeal = autoHealEnabled()
         for ((slot, wv) in webViews.toMap()) {
+            val desk = isSlotDesktop(slot)
             runCatching {
                 wv.evaluateJavascript(
-                    "(function(){var c=window.__MUSE_CFG;if(c){c.spoof=$keep;c.enterNewline=$enter;c.notifications=$alerts;}})();",
+                    "(function(){var c=window.__MUSE_CFG;if(c){c.spoof=$keep;c.enterNewline=$enter;c.notifications=$alerts;c.layoutFix=$layoutFix;c.autoHeal=$autoHeal;c.isDesktop=$desk;}if(typeof window.__museRefreshLayoutFix==='function'){window.__museRefreshLayoutFix();}})();",
                     null
                 )
                 installCoreScripts(wv, slot)
             }
         }
+    }
+
+    /** Soft-heals a single slot: flushes cookies, closes zombie sockets, pulses controlled wake & retries scheduled tasks. */
+    private fun softHealSlot(slot: Int, reason: String, forceWsReset: Boolean = false, notifyUser: Boolean = false) {
+        val wv = webViews[slot] ?: return
+        runCatching { cookieManagerFor(slot).flush() }
+        val qReason = JSONObject.quote(reason)
+        val js = "(function(){if(typeof window.__museSoftWake==='function'){return window.__museSoftWake($qReason,$forceWsReset);}return 'no-hook';})();"
+        wv.evaluateJavascript(js) { res ->
+            lastHealAtMs = SystemClock.elapsedRealtime()
+            lastHealReason = "$reason (slot $slot)"
+            totalHeals++
+            if (res != null && res.contains("no-hook") && notifyUser) {
+                cleanReloadSlotKeepingDraft(slot)
+            } else if (notifyUser) {
+                toast("Healing sockets & refreshing tasks… (tap banner again for clean reload)")
+            }
+            slotHealthMap[slot] = (slotHealthMap[slot] ?: SlotHealth()).copy(
+                state = "OK",
+                stuckSendSec = 0,
+                updatedAt = SystemClock.elapsedRealtime()
+            )
+            refreshStatusStrip()
+            highlightActiveTab(activeSlot)
+            updateServiceTelemetryNotification(force = true)
+        }
+    }
+
+    private fun softHealAllWebViews(reason: String, forceWsReset: Boolean = false) {
+        if (!isOnline) return
+        val targets = webViews.keys.toList()
+        if (targets.isEmpty()) return
+        for (s in targets) {
+            softHealSlot(s, reason, forceWsReset = forceWsReset, notifyUser = false)
+        }
+    }
+
+    /** Backs up any unsent prompt into sessionStorage, flushes cookies, and cleanly reloads the active tab. */
+    private fun cleanReloadSlotKeepingDraft(slot: Int) {
+        val wv = webViews[slot] ?: return
+        runCatching { cookieManagerFor(slot).flush() }
+        wv.evaluateJavascript("(function(){if(typeof window.__museBackupDraft==='function'){window.__museBackupDraft();}return 'ok';})();") {
+            slotHealthMap.remove(slot)
+            refreshStatusStrip()
+            toast("Reloading cleanly (draft preserved)…")
+            wv.reload()
+        }
+    }
+
+    private fun updateServiceTelemetryNotification(force: Boolean = false) {
+        if (!MuseKeepAliveService.isRunning) return
+        val warm = webViews.size
+        val ws = slotHealthMap.values.sumOf { it.openWs }
+        val tasks = slotHealthMap.values.sumOf { it.activeTasks }
+        val degradedSlot = slotHealthMap.entries.firstOrNull {
+            it.value.state in setOf("STUCK_SEND", "TASKS_FAILED", "STALE", "RESPONSE_ERROR")
+        }
+        val (text, degraded) = when {
+            !isOnline -> "Offline — waiting for network • $warm warm" to true
+            degradedSlot != null -> "${getSlotName(degradedSlot.key)}: ${degradedSlot.value.detail.ifBlank { "stalled" }} — tap Reconnect" to true
+            tasks > 0 -> "Live • $tasks active task • $ws WS • $warm warm" to false
+            ws > 0 -> "Live • $ws WS open • $warm warm • Tap to return" to false
+            else -> "Monitoring $warm warm account(s) • Tap to return" to false
+        }
+        MuseKeepAliveService.updateStatus(this, text, degraded = degraded, force = force)
     }
 
     /** Runs the core script directly when the WebView has no DOCUMENT_START_SCRIPT support (guarded against double-run in JS). */
@@ -4763,6 +4969,32 @@ class MainActivity : AppCompatActivity() {
 
         override fun onDownloadSaved(name: String, mime: String, uri: String, size: Long) {
             mainHandler.post { recordDownload(name, mime, uri, size) }
+        }
+
+        override fun onHealthTelemetry(
+            slot: Int,
+            state: String,
+            openWs: Int,
+            activeTasks: Int,
+            stuckSendSec: Int,
+            fetchErrors: Int,
+            detail: String
+        ) {
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                slotHealthMap[slot] = SlotHealth(
+                    state = state,
+                    openWs = openWs,
+                    activeTasks = activeTasks,
+                    stuckSendSec = stuckSendSec,
+                    fetchErrors = fetchErrors,
+                    detail = detail,
+                    updatedAt = SystemClock.elapsedRealtime()
+                )
+                if (slot == activeSlot) refreshStatusStrip()
+                highlightActiveTab(activeSlot)
+                updateServiceTelemetryNotification(force = state != "OK")
+            }
         }
 
         override fun onSignupBlocked(slot: Int) {
@@ -4864,8 +5096,17 @@ class MainActivity : AppCompatActivity() {
     private fun removeDownloadEntry(entry: JSONObject, deleteFile: Boolean) {
         val uriStr = entry.optString("uri")
         val at = entry.optLong("at")
-        if (deleteFile && uriStr.startsWith("content://media")) {
-            runCatching { contentResolver.delete(Uri.parse(uriStr), null, null) }
+        if (deleteFile) {
+            if (uriStr.startsWith("content://media")) {
+                runCatching { contentResolver.delete(Uri.parse(uriStr), null, null) }
+            } else if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+                val name = entry.optString("name")
+                if (name.isNotBlank()) {
+                    @Suppress("DEPRECATION")
+                    val legacy = File(File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Muse"), name)
+                    runCatching { if (legacy.exists()) legacy.delete() }
+                }
+            }
         }
         writeDownloads(readDownloads().filter { it.optLong("at") != at || it.optString("uri") != uriStr })
     }
@@ -5205,6 +5446,11 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.action == MuseKeepAliveService.ACTION_RECONNECT) {
+            softHealAllWebViews("notif-reconnect", forceWsReset = true)
+            toast("Reconnecting & healing active accounts…")
+            return
+        }
         val shortcutSlot = intent.getIntExtra("open_slot", -1)
         if (shortcutSlot > 0 && slotOrder.contains(shortcutSlot)) {
             switchAccount(shortcutSlot, forceNewLoad = false)
@@ -5258,6 +5504,17 @@ class MainActivity : AppCompatActivity() {
         } else {
             webViews[activeSlot]?.onResume()
             highlightActiveTab(activeSlot)
+            val sleptMs = if (backgroundAt > 0L) SystemClock.elapsedRealtime() - backgroundAt else 0L
+            if (sleptMs > 35_000L && isOnline) {
+                backgroundAt = 0L
+                val forceReset = sleptMs > 120_000L || activeSlotNeedsHeal() != null
+                mainHandler.postDelayed({
+                    if (!isFinishing && !isDestroyed) {
+                        softHealSlot(activeSlot, "foreground-resume", forceWsReset = forceReset)
+                    }
+                }, 450)
+            }
+            updateServiceTelemetryNotification(force = true)
             val extSlot = awaitingExternalSignupSlot
             if (extSlot > 0 && extSlot == activeSlot) {
                 awaitingExternalSignupSlot = -1
@@ -5275,6 +5532,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        MuseKeepAliveService.onReconnectRequested = null
+        MuseKeepAliveService.onStoppedByUser = null
         if (isFinishing) MuseKeepAliveService.stop(this)
         slotBridges.values.toList().forEach { runCatching { it.shutdown() } }
         slotBridges.clear()

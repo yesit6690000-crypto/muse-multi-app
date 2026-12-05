@@ -24,6 +24,7 @@ import com.custom.multimuse.web.MuseWebHardening
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -62,6 +63,15 @@ class MuseHardcoreBridge(
         fun requestLegacyStoragePermission()
         fun onSignupBlocked(slot: Int)
         fun onDownloadSaved(name: String, mime: String, uri: String, size: Long)
+        fun onHealthTelemetry(
+            slot: Int,
+            state: String,
+            openWs: Int,
+            activeTasks: Int,
+            stuckSendSec: Int,
+            fetchErrors: Int,
+            detail: String
+        )
     }
 
     private class DownloadSession(
@@ -227,6 +237,28 @@ class MuseHardcoreBridge(
     fun notifyError(token: String?, message: String?) {
         if (!authorized(token)) return
         toast((message ?: "Error").take(140))
+    }
+
+    @JavascriptInterface
+    fun reportHealthState(
+        token: String?,
+        state: String?,
+        openWs: Int,
+        activeTasks: Int,
+        stuckSendSec: Int,
+        fetchErrors: Int,
+        detail: String?
+    ) {
+        if (!authorized(token)) return
+        callbacks.onHealthTelemetry(
+            slot = slot,
+            state = (state ?: "OK").take(32),
+            openWs = openWs.coerceIn(0, 64),
+            activeTasks = activeTasks.coerceIn(0, 32),
+            stuckSendSec = stuckSendSec.coerceIn(0, 86400),
+            fetchErrors = fetchErrors.coerceIn(0, 9999),
+            detail = (detail ?: "").take(160)
+        )
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -412,7 +444,7 @@ class MuseHardcoreBridge(
     }
 
     /** Up to 3 attempts with back-off for network hiccups and 5xx answers; 4xx answers are returned immediately. */
-    private fun executeWithRetry(request: Request): okhttp3.Response {
+    private suspend fun executeWithRetry(request: Request): okhttp3.Response {
         var attempt = 0
         var last: IOException? = null
         while (attempt < 3) {
@@ -426,7 +458,7 @@ class MuseHardcoreBridge(
             } catch (e: IOException) {
                 last = e
                 attempt++
-                if (attempt < 3 && !closed) Thread.sleep(700L * attempt)
+                if (attempt < 3 && !closed) delay(700L * attempt)
             }
         }
         throw last ?: IOException("Network error")

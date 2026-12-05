@@ -1,8 +1,8 @@
 #!/data/data/com.termux/files/usr/bin/bash
 set -euo pipefail
 
-# Muse v10 Pro — Termux APK Puller & SHA-256 Verifier
-# Downloads latest successful Muse v10 APKs from GitHub Actions directly to Android Downloads/Muse-APKs/
+# Muse v11 Pro — Termux APK Puller & SHA-256 Verifier
+# Downloads latest successful Muse v11 APKs from GitHub Actions directly to Android Downloads/Muse-APKs/
 #
 # Usage:
 #   bash muse_apk_sync.sh                 # pull latest completed build run

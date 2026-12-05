@@ -14,8 +14,8 @@ android {
         applicationId = "com.custom.multimuse.m$appNum"
         minSdk = 24
         targetSdk = 35
-        versionCode = 11
-        versionName = "10.0"
+        versionCode = 12
+        versionName = "11.0"
         manifestPlaceholders["appName"] = "Muse $appNum"
     }
 

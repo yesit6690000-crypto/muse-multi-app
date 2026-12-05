@@ -14,19 +14,20 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.custom.multimuse.MainActivity
+import com.custom.multimuse.bridge.MuseHardcoreBridge
 
 /**
- * Foreground "background engine".
+ * Foreground "background engine" v11 Ultra.
  *
- * Keeps the process, WebView sockets and generation tasks alive while the user is in another app.
- * Hardening over the original fix-pack:
- *  - every start is wrapped (Android 12+ ForegroundServiceStartNotAllowedException can no longer crash the app)
- *  - WakeLock uses a timeout + renewal loop instead of an unbounded acquire() (no stuck wakelock if the service dies)
- *  - Android 15 dataSync timeout handled through onTimeout()
- *  - a "Stop" action on the notification so the user can always turn it off
- *  - no blind restart in onTaskRemoved (WebViews die with the task, so a restarted service would keep nothing alive)
+ * Upgrades over v10:
+ *  - Live dynamic telemetry in the ongoing notification (open WebSockets, active tasks, degraded/stalled warnings)
+ *  - One-tap "Reconnect" action directly in the notification shade (heals zombie WebSockets without losing drafts)
+ *  - "Stop" action cleanly persists keep_alive=false & notifies MainActivity so the UI stays in sync
+ *  - Android 15 dataSync onTimeout() posts an explicit high-priority alert instead of silently dying
+ *  - Timed WakeLock + WiFi low-latency lock with renewal loop
  */
 class MuseKeepAliveService : Service() {
 
@@ -44,14 +45,41 @@ class MuseKeepAliveService : Service() {
     companion object {
         const val CHANNEL_ID = "muse_background_engine"
         const val NOTIF_ID = 1001
+        const val NOTIF_TIMEOUT_ID = 1002
         const val ACTION_STOP = "com.custom.multimuse.STOP_ENGINE"
+        const val ACTION_RECONNECT = "com.custom.multimuse.RECONNECT_ENGINE"
+        const val ACTION_UPDATE_STATUS = "com.custom.multimuse.UPDATE_ENGINE_STATUS"
+        const val EXTRA_STATUS_TEXT = "status_text"
+        const val EXTRA_DEGRADED = "degraded"
 
         private const val WAKELOCK_TIMEOUT_MS = 10 * 60 * 1000L
         private const val RENEW_INTERVAL_MS = 9 * 60 * 1000L
+        private const val MIN_UPDATE_INTERVAL_MS = 4_000L
 
         @Volatile
         var isRunning: Boolean = false
             private set
+
+        @Volatile
+        var startedAtMs: Long = 0L
+            private set
+
+        @Volatile
+        var liveStatusText: String = "Engine live • monitoring sockets & alerts"
+            private set
+
+        @Volatile
+        var isDegraded: Boolean = false
+            private set
+
+        @Volatile
+        private var lastNotifUpdateMs: Long = 0L
+
+        @Volatile
+        var onReconnectRequested: (() -> Unit)? = null
+
+        @Volatile
+        var onStoppedByUser: (() -> Unit)? = null
 
         fun ensureChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -85,23 +113,111 @@ class MuseKeepAliveService : Service() {
         fun stop(context: Context) {
             runCatching { context.stopService(Intent(context, MuseKeepAliveService::class.java)) }
         }
+
+        /** Updates the ongoing foreground notification with live socket/task telemetry (rate-limited). */
+        fun updateStatus(context: Context, statusText: String, degraded: Boolean = false, force: Boolean = false) {
+            val changed = statusText != liveStatusText || degraded != isDegraded
+            liveStatusText = statusText
+            isDegraded = degraded
+            if (!isRunning) return
+            val now = SystemClock.elapsedRealtime()
+            if (!force && !changed) return
+            if (!force && now - lastNotifUpdateMs < MIN_UPDATE_INTERVAL_MS) return
+            lastNotifUpdateMs = now
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                nm.notify(NOTIF_ID, buildNotificationFor(context, statusText, degraded))
+            }
+        }
+
+        internal fun buildNotificationFor(context: Context, statusText: String, degraded: Boolean): Notification {
+            val label = runCatching {
+                context.applicationInfo.loadLabel(context.packageManager).toString()
+            }.getOrDefault("Muse")
+
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            val pendingOpen = PendingIntent.getActivity(
+                context, 0, openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val reconnectIntent = Intent(context, MuseKeepAliveService::class.java).apply {
+                action = ACTION_RECONNECT
+            }
+            val pendingReconnect = PendingIntent.getService(
+                context, 2, reconnectIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val stopIntent = Intent(context, MuseKeepAliveService::class.java).apply {
+                action = ACTION_STOP
+            }
+            val pendingStop = PendingIntent.getService(
+                context, 1, stopIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val title = if (degraded) "$label • Connection needs heal" else "$label active in background"
+
+            return NotificationCompat.Builder(context, CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(statusText)
+                .setSmallIcon(android.R.drawable.stat_notify_sync)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                .setContentIntent(pendingOpen)
+                .addAction(0, "Reconnect", pendingReconnect)
+                .addAction(0, "Stop", pendingStop)
+                .build()
+        }
     }
 
     override fun onCreate() {
         super.onCreate()
         ensureChannel(this)
         isRunning = true
+        startedAtMs = SystemClock.elapsedRealtime()
         acquireLocks()
         handler.postDelayed(renewRunnable, RENEW_INTERVAL_MS)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            shutdown()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                persistKeepAliveOff()
+                onStoppedByUser?.invoke()
+                shutdown()
+                return START_NOT_STICKY
+            }
+            ACTION_RECONNECT -> {
+                val cb = onReconnectRequested
+                if (cb != null) {
+                    handler.post { runCatching { cb.invoke() } }
+                } else {
+                    runCatching {
+                        val open = Intent(this, MainActivity::class.java).apply {
+                            action = ACTION_RECONNECT
+                            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(open)
+                    }
+                }
+                updateStatus(this, "Reconnecting & healing sockets…", degraded = false, force = true)
+                return START_STICKY
+            }
+            ACTION_UPDATE_STATUS -> {
+                val txt = intent.getStringExtra(EXTRA_STATUS_TEXT) ?: liveStatusText
+                val deg = intent.getBooleanExtra(EXTRA_DEGRADED, false)
+                updateStatus(this, txt, deg, force = true)
+                return START_STICKY
+            }
         }
 
-        val notification = buildServiceNotification()
+        val notification = buildNotificationFor(this, liveStatusText, isDegraded)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -109,15 +225,15 @@ class MuseKeepAliveService : Service() {
                 startForeground(NOTIF_ID, notification)
             }
         } catch (_: Throwable) {
-            // Foreground start refused by the OS: stop cleanly instead of crashing the process.
             shutdown()
             return START_NOT_STICKY
         }
         return START_STICKY
     }
 
-    /** Android 15+: dataSync foreground services have a time budget; stop gracefully when it expires. */
+    /** Android 15+: dataSync foreground services have a time budget; alert the user clearly when it expires. */
     override fun onTimeout(startId: Int, fgsType: Int) {
+        postTimeoutAlert()
         shutdown()
     }
 
@@ -134,6 +250,39 @@ class MuseKeepAliveService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun persistKeepAliveOff() {
+        runCatching {
+            val prefsName = "mm_enterprise_prefs_" + packageName.replace(".", "_")
+            getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("keep_alive", false)
+                .apply()
+        }
+    }
+
+    private fun postTimeoutAlert() {
+        runCatching {
+            MuseHardcoreBridge.ensureChannels(this)
+            val label = runCatching { applicationInfo.loadLabel(packageManager).toString() }.getOrDefault("Muse")
+            val openIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            val pending = PendingIntent.getActivity(
+                this, 3, openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val alert = NotificationCompat.Builder(this, MuseHardcoreBridge.ALERT_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setContentTitle("$label background limit reached")
+                .setContentText("Android paused the background engine — tap to resume and reconnect Muse")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(pending)
+                .build()
+            (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.notify(NOTIF_TIMEOUT_ID, alert)
+        }
+    }
 
     private fun shutdown() {
         isRunning = false
@@ -170,7 +319,6 @@ class MuseKeepAliveService : Service() {
                 if (wifiLock?.isHeld != true) wifiLock?.acquire()
             }
         } catch (_: Throwable) {
-            // Locks are best-effort: never let them take the app down.
         }
     }
 
@@ -183,35 +331,5 @@ class MuseKeepAliveService : Service() {
             if (wifiLock?.isHeld == true) wifiLock?.release()
         } catch (_: Throwable) {
         }
-    }
-
-    private fun buildServiceNotification(): Notification {
-        val label = runCatching { applicationInfo.loadLabel(packageManager).toString() }.getOrDefault("Muse")
-
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
-        }
-        val pendingOpen = PendingIntent.getActivity(
-            this, 0, openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val stopIntent = Intent(this, MuseKeepAliveService::class.java).apply { action = ACTION_STOP }
-        val pendingStop = PendingIntent.getService(
-            this, 1, stopIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("$label active in background")
-            .setContentText("WebSockets & push alerts running • Tap to return")
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .setContentIntent(pendingOpen)
-            .addAction(0, "Stop", pendingStop)
-            .build()
     }
 }
